@@ -40,6 +40,22 @@ export class Rejection extends Error {
   constructor(code:string, readonly extra:Row={}) {super(code)}
 }
 
+/** Page the native order. Extensions can be added or withdrawn during a
+ * lookup, so never join slices from different directories or bindings. */
+export function commandPage<T>(x: LocalExchange, commands: readonly T[]) {
+  const {page, limit = 64, query} = x.body;
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256)
+    throw new Rejection('invalid_request');
+  const revision = alias(x.target.binding_id, x.target.session_id, x.target.workspace_id, query, commands);
+  const cursor = (index: number) => index + '.' + revision;
+  const offset = page === undefined ? 0 : Number(String(page).split('.')[0]);
+  if (page !== undefined && (!Number.isSafeInteger(offset) || offset <= 0 ||
+      offset >= commands.length || page !== cursor(offset))) throw new Rejection('stale_cursor');
+  const end = Math.min(offset + limit, commands.length);
+  return {items:commands.slice(offset, end), has_more:end < commands.length,
+    ...(end < commands.length && {next:cursor(end)})};
+}
+
 export function receipt(x:LocalExchange,state='completed',extra:Row={}){
   return {receipt_id:x.request_id,state,effect:state==='completed'?'applied':'admitted',...extra};
 }

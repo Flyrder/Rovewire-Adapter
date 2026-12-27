@@ -15,7 +15,7 @@ import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import {
-  isWrite, exchange, page, respond as replyR3, receipt, entry, status, alias,
+  isWrite, exchange, page, commandPage, respond as replyR3, receipt, entry, status, alias,
   Rejection, type Row, type LocalExchange,
 } from '@rovewire-labs/common/session-exchange';
 import { isRecord } from '@rovewire-labs/common/json';
@@ -504,7 +504,10 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             }else{
               const r:Row=await dir.invoke({...x,body:x.op==='model.select'?{scope:x.body.scope,model:{
                 provider:x.body.provider_id,model_id:x.body.model_id}}:x.body},signal,current.running);
-              if(Array.isArray(r.candidates))return {items:r.candidates.map(({type,...v})=>v),has_more:false};
+              if(Array.isArray(r.candidates)){
+                const items=r.candidates.map(({type,...v})=>v);
+                return x.body.kind === 'command' ? commandPage(x, items) : {items,has_more:false};
+              }
               if(x.op==='command.invoke'){
                 if(r.state!=='completed')throw new Rejection('outcome_unknown');
                 return {receipt:receipt(x),command_id:x.body.command_id};

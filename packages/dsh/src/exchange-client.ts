@@ -262,8 +262,20 @@ export class ExchangePanel {
     }
     if (body.type === 'models') return { status: 'ok', ...await call('model.list', body.page ? { page: string(body.page) } : {}) };
     if (body.type === 'inputCandidates') {
-      const result = await call('input.candidates', { kind: string(body.kind), query: stringOrEmpty(body.query) });
-      return { status: 'ok', candidates: result.items };
+      const query = { kind: string(body.kind), query: stringOrEmpty(body.query) };
+      const candidates: Fields[] = [], seen = new Set<string>();
+      let page: string | undefined;
+      do {
+        const result = await call('input.candidates', { ...query, ...(page && {page}) });
+        if (this.#open.get(key) !== entry) throw this.routeChanged();
+        const found = records(result.items);
+        candidates.push(...found);
+        if (!result.has_more) break;
+        page = string(result.next);
+        if (!found.length || seen.has(page)) throw new GatewayError('stale_cursor', 'Candidate list did not advance');
+        seen.add(page);
+      } while (page);
+      return { status: 'ok', candidates };
     }
     if (scope !== body.submissionScope) throw new GatewayError('invalid_request', 'Session endpoints changed');
     if (body.type === 'controls' || body.type === 'interactions') {

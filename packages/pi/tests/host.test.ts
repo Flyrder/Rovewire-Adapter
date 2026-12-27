@@ -115,6 +115,44 @@ async function openSession(
   return { sessionId: opened.session_id, cursor: opened.cursor };
 }
 
+test('a bound runtime paginates every registered command and detects a changed extension set',
+  { skip: needsPi }, async (t) => {
+    const env = await createTestEnvironment();
+    const factory = new FakeRuntimeFactory({
+      sessionId:env.sessionId, entries:writableSyntheticEntries(),
+      onPrompt: (message, runtime) => {
+        runtime.append(...turnEntries(1, message));
+        runtime.settle({type:'agent_settled',aborted:false});
+      },
+    });
+    const host = hostFor(env, factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+    const {sessionId} = await openSession(host,env,'alice','continue');
+    const read = async (page?: string) => await host.exchange('alice', {
+      method:'host_exchange',revision:3,op:'input.candidates',request_id:'6b968cd8-2440-43dd-8f98-25202035200c',
+      target:{session_id:sessionId,binding_id:'preview'}, route:{workspace_id:'ws-a',mode:'continue'},
+      body:{kind:'command',query:'',limit:64,...(page && {page})},
+    }) as {result:{items:{id:string}[];next?:string;has_more:boolean};error?:{code:string}};
+    await host.submit('alice',sessionId,'warm-command-runtime','open',undefined);
+    assert.ok(factory.lastRuntime);
+    const commands = Array.from({length:135}, (_,i) => ({name:'skill:分区-' + i}));
+    Object.assign(factory.lastRuntime,{ commands:async () => commands });
+    const one = (await read()).result;
+    assert.equal(one.items.length, 64);
+    assert.ok(one.has_more && one.next);
+    const two = (await read(one.next)).result;
+    assert.ok(two.has_more && two.next);
+    const end = (await read(two.next)).result;
+    assert.equal(end.has_more, false);
+    assert.deepEqual([...one.items,...two.items,...end.items].map(c => c.id),commands.map(c => c.name));
+    commands.pop();
+    assert.equal((await read(one.next)).error?.code,'stale_cursor');
+    assert.equal(factory.promptCount,1);
+  });
+
 test('catalog exposes only workspaces and sessions readable by the peer', { skip: needsPi }, async (t) => {
   const env = await createTestEnvironment();
   const factory = new FakeRuntimeFactory({ sessionId: env.sessionId });

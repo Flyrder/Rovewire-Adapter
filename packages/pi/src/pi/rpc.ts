@@ -178,7 +178,8 @@ export class PiRpcProcess extends EventEmitter {
     const data = await this.command({ type: 'get_commands' }, 15000) as { commands?: unknown };
     if (!Array.isArray(data?.commands)) throw new HostError('execution_failed', 'Pi returned no command directory');
     return data.commands.flatMap((command: { name?: unknown; description?: unknown } | null) =>
-      typeof command?.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_:/.-]{0,127}$/.test(command.name)
+      typeof command?.name === 'string' && /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_:/.-]*$/u.test(command.name) &&
+        Buffer.byteLength(command.name) <= 256
         ? [{
             name: command.name,
             ...(typeof command.description === 'string' ? { description: command.description } : {})

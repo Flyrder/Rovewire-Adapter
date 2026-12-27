@@ -15,7 +15,7 @@ function allowedModels(profile: PiAgentProfile, models: readonly PiModelChoice[]
 import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
+import { alias, commandPage, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
 import { projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
@@ -377,7 +377,7 @@ export class PiHostService {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return [];
     const commands = await runtime.commands?.() ?? [];
-    return commands.filter((command) => command.name.toLowerCase().includes(search)).slice(0, 50)
+    return commands.filter((command) => command.name.toLowerCase().includes(search))
       .map((command) => ({
         id: command.name,
         label: command.name,
@@ -855,7 +855,8 @@ export class PiHostService {
       if(x.op==='input.candidates'){
         const kind=x.body.kind as HostInputKind;
         const values=await this.inputCandidates(peer,session,kind,String(x.body.query));
-        return {items:values.map(v=>({...v,kind})),has_more:false};
+        const items=values.map(v=>({...v,kind}));
+        return kind === 'command' ? commandPage(x, items) : {items,has_more:false};
       }
       if(x.op==='command.invoke'){
         const name=String(x.body.command_id);

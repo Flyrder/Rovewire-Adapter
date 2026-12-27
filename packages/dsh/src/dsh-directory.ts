@@ -89,15 +89,17 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     if (!agent) return unsupported();
     if (x.op === 'input.candidates') {
       const query = body.query ?? '';
-      if (body.page !== undefined || typeof query !== 'string' || query.length > 512) return invalid();
+      if (typeof query !== 'string' || query.length > 512) return invalid();
       if (body.kind === 'file' && files?.list) {
+        if (body.page !== undefined) return invalid();
         if (/^(?:[/\\~]|[a-z]:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(query)) return invalid();
         const candidates = (await files.list(agent, query, signal)).slice(0, 100)
           .map(f => ({ id: f.path, label: f.path, kind: 'file', type: f.kind }));
         return { candidates };
       }
       if (body.kind !== 'command' || !commands?.list) return unsupported();
-      return { candidates: commands.list(agent).filter(c => c.name.includes(query)).slice(0, 100)
+      const search = query.toLowerCase();
+      return { candidates: commands.list(agent).filter(c => c.name.toLowerCase().includes(search))
         .map(c => ({ kind: 'command', id: c.name, label: c.name, description: c.description.slice(0, 512) })) };
     }
     if (!commands?.execute) return unsupported();
