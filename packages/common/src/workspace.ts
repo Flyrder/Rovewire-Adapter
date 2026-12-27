@@ -1,16 +1,40 @@
 import {lstatSync, mkdtempSync, readlinkSync, realpathSync, statSync} from 'node:fs';
 import {isAbsolute, resolve, win32} from 'node:path';
 
-// Only for adapter-owned paths. Keep ordinary names for native CLIs when
-// possible. On Windows mkdtemp can report a missing parent for long paths
-// even though stat and mkdir succeed on that same directory.
+// CreateProcessW still limits cwd to MAX_PATH including the final separator
+// and NUL. Reserve six more characters for mkdtemp's random suffix.
+const maxWindowsPrefix = 260 - 2 - 6;
+
+function shortProbePrefix(prefix:string):string {
+  const local = selectedPath(process.env.LOCALAPPDATA ?? '');
+  if (!local || local.startsWith('\\\\') || selectedPath(prefix) !== prefix) throw Error('invalid_request');
+  const root = win32.join(local,'Rovewire');
+  const state = win32.dirname(prefix);
+  const compact = win32.join(root,'.probe-');
+  // The managed launcher pins this private root and excludes it from grants.
+  // Never substitute a system temp folder or follow a redirected parent.
+  if (compact.length > maxWindowsPrefix || !state.startsWith(root + '\\')) throw Error('invalid_request');
+  let current = state.slice(0,3);
+  for (const part of state.slice(3).split('\\')) {
+    current = win32.join(current,part);
+    if (!lstatSync(current).isDirectory()) throw Error('invalid_request');
+  }
+  if (realpathSync.native(state) !== state) throw Error('invalid_request');
+  return compact;
+}
+
+// Each temporary home doubles as the native process working directory.
 export function privateTempDirectory(prefix:string):string {
+  if (process.platform === 'win32' && prefix.length > maxWindowsPrefix) prefix = shortProbePrefix(prefix);
   try { return mkdtempSync(prefix); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (process.platform !== 'win32' || !isAbsolute(prefix) ||
         (code !== 'ENOENT' && code !== 'ENAMETOOLONG')) throw error;
-    return mkdtempSync(win32.toNamespacedPath(prefix));
+    // Only creation needs the extended prefix. Passing it through to a CLI
+    // would add four characters to an otherwise valid working directory.
+    const path = mkdtempSync(win32.toNamespacedPath(prefix));
+    return win32.join(win32.dirname(prefix),win32.basename(path));
   }
 }
 

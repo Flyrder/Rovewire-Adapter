@@ -1,11 +1,34 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,symlinkSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,symlinkSync,rmSync,writeFileSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {localPath} from '@rovewire-labs/common/workspace';
 import {inventory} from '../src/store.js';
 import {samePath} from '../src/catalog.js';
+import {qualify} from '../src/compatibility.js';
+
+test('rejected kernel qualification removes only its private working directory',async t=>{
+  const root=realpathSync.native(mkdtempSync(join(tmpdir(),'probe-')));
+  const local=process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA=root;
+  t.after(()=>{
+    if(local===undefined)delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA=local;
+    rmSync(root,{recursive:true,force:true});
+  });
+  const app=join(root,'Rovewire');
+  const state=join(app,'profile-'.repeat(18),'hosts','a'.repeat(96));
+  const home=join(root,'home');
+  mkdirSync(state,{recursive:true});mkdirSync(home);
+  writeFileSync(join(app,'.probe-neighbor'),'keep');
+  const before=readdirSync(app);
+  await assert.rejects(qualify(process.execPath,home,state),/incompatible_kernel/);
+  assert.deepEqual(readdirSync(app),before);
+  assert.deepEqual(readdirSync(state),[]);
+  assert.deepEqual(readdirSync(home),[]);
+  assert.equal(readFileSync(join(app,'.probe-neighbor'),'utf8'),'keep');
+});
 
 test('only Codex database journals block admission and unknown generations fail closed',t=>{
   const dir=mkdtempSync(join(tmpdir(),'inventory-'));
