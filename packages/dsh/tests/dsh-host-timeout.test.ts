@@ -175,13 +175,14 @@ for (const [name, command, budget] of [
 }
 
 test('a live pull can wait 25 s and a slow frame still counts against its 28 s deadline', options, async t => {
-  const { open } = await fixture(t, {
+  const { open, events } = await fixture(t, {
     state: async () => ({ running: true }),
     async *follow(_: object, signal: AbortSignal) {
-      yield { assistantStream: { revision: 0, activeAttempt: { attemptId: 'a', turn: 1, nextIndex: 0, stream: [] } } };
+      yield { assistantStream: { revision: 0, activeAttempt: { attemptId: 'a', turn: 1, startedAfterSeq: 0, nextIndex: 0, stream: [] } } };
       await once(signal, 'abort');
     },
   });
+  events.push({ seq: 0, type: 'turn/start', data: { turn: 1 } });
   const baseline = await open();
   baseline.client.end(frame(r3('live.baseline')));
   const { epoch, after } = await baseline.result();

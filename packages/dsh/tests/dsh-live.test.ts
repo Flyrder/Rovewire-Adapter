@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DshWindow } from '../src/dsh-live.js';
+import { controlState, observedTurn, type Services } from '../src/dsh-controls.js';
+import type { LocalExchange } from '@rovewire-labs/common/session-exchange';
 
 // Synthetic input replayed through the installed session controllers.
 const traces = [
@@ -163,6 +165,59 @@ const traces = [
     }
   }
 ];
+
+test('DSH publishes the control identity across baseline, pull, warm rebind and reconnect', async () => {
+  const events = [{ seq: 0, type: 'turn/start', data: { turn: 1 } }];
+  const session = { id: 's', snapshotEvents: () => events };
+  const services = {
+    agents: { get: () => ({ status: 'running', session }) },
+    sessionController: { cancel: () => ({ accepted: true }) },
+  } as unknown as Services;
+  const live = new DshWindow(session.id);
+  const trace = traces[0]!;
+  try {
+    live.start({ assistantStream: trace.start });
+    const turn = observedTurn('A', events)!;
+    const snapshot = live.baselineFor(turn);
+    const waiting = live.waitFor(turn, { epoch: snapshot.epoch, after: '0', wait_ms: 1000 });
+    for (const frame of trace.frames.slice(0, -1)) live.push(frame);
+    assert.equal(snapshot.active, true);
+    assert.equal(snapshot.turn_id, turn.id);
+    assert.equal((await waiting).rebaseline_required, undefined);
+    for (const binding_id of ['A', 'B', 'A']) {
+      const request = {
+        target: { session_id: 's', binding_id },
+        body: { control_grants: ['attempt.cancel'] },
+      } as unknown as LocalExchange;
+      const state = await controlState(services, request, events, new AbortController().signal);
+      const current = observedTurn(binding_id, events);
+      const base = live.baselineFor(current);
+      const page = await live.waitFor(current, { epoch: base.epoch, after: '0' });
+      assert.ok(Array.isArray(page.frames) && page.frames.length > 0);
+      for (const item of [base, ...page.frames]) {
+        assert.ok(state.active_attempt_id);
+        assert.equal(item.turn_id, state.active_attempt_id);
+        assert.equal(item.attempt_id, state.active_attempt_id);
+        assert.equal(item.turn_id === turn.id, binding_id === 'A');
+      }
+    }
+    for (const stale of [
+      observedTurn('A', [...events, { seq: 1, type: 'turn/end', data: { turn: 1 } }]),
+      observedTurn('A', [{ ...events[0]!, seq: 9 }]),
+      observedTurn('A', [{ ...events[0]!, data: { turn: 2 } }]),
+    ]) {
+      assert.equal(live.baselineFor(stale).active, false);
+      assert.equal((await live.waitFor(stale, { epoch: snapshot.epoch, after: '0' })).rebaseline_required, true);
+    }
+    const resumed = new DshWindow(session.id);
+    try {
+      resumed.start({ assistantStream: trace.resume });
+      assert.equal(resumed.baselineFor(turn).attempt_id, turn.id);
+      assert.notEqual(resumed.epoch, snapshot.epoch);
+      assert.equal((await resumed.waitFor(turn, { epoch: snapshot.epoch, after: '0' })).reason, 'epoch_changed');
+    } finally { resumed.close(); }
+  } finally { live.close(); }
+});
 
 for (const trace of traces) test('DSH live reconnect and abandonment ' + trace.version, () => {
   const live = new DshWindow('scope');

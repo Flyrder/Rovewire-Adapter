@@ -40,11 +40,38 @@ function unpack(stream: unknown): Row[] {
 }
 
 import {TurnWindow,idle} from '@rovewire-labs/common/live-window';
+import type { observedTurn } from './dsh-controls.js';
+
+type Turn = ReturnType<typeof observedTurn>;
 export class DshWindow extends TurnWindow{
   readonly controller=new AbortController();
   private nativeRevision=0;
   private next=0;
   private stream?:string;
+  private native?: { turn: number; after: number };
+
+  // A window is shared by observers. Project copies, never the ring itself.
+  // A subscriber can arrive before the first native stream frame.
+  private matches(turn: Turn) {
+    return turn && (!this.native ||
+      (turn.turn === this.native.turn && turn.seq <= this.native.after));
+  }
+  baselineFor(turn: Turn, pending?: Parameters<TurnWindow['baseline']>[0]): Row {
+    if (!turn || !this.matches(turn)) return idle();
+    const base = this.baseline(pending);
+    if (base.active) base.turn_id = base.attempt_id = turn.id;
+    return base;
+  }
+  async waitFor(turn: Turn, body: Row, signal?: AbortSignal): Promise<Row> {
+    const ended = { rebaseline_required: true, reason: 'turn_ended' };
+    if (!turn || !this.matches(turn)) return ended;
+    const page = await this.wait(body, signal);
+    if (!this.matches(turn)) return ended;
+    if (Array.isArray(page.frames)) {
+      for (const frame of page.frames) frame.turn_id = frame.attempt_id = turn.id;
+    }
+    return page;
+  }
   constructor(readonly scope:string){super(randomUUID(),randomUUID())}
   override close(){super.close();this.controller.abort()}
   start(snapshot:unknown):Row{
@@ -53,6 +80,7 @@ export class DshWindow extends TurnWindow{
     this.nativeRevision=index(snapshot.assistantStream.revision);
     if(!row(active))return idle();
     if(typeof active.attemptId!=='string')return stale();
+    this.native = { turn: index(active.turn), after: index(active.startedAfterSeq) };
     this.stream=alias(this.scope,'stream',active.attemptId);
     this.attempt=this.stream;this.turn=alias(this.scope,active.turn);
     this.next=index(active.nextIndex);
@@ -80,6 +108,8 @@ export class DshWindow extends TurnWindow{
     if (!row(f) || typeof f.attemptId !== 'string' || index(f.revision) !== ++this.nativeRevision) return stale();
     const stream = alias(this.scope, 'stream', f.attemptId);
     if (f.type === 'start') {
+      if (this.native) return stale();
+      this.native = { turn: index(f.turn), after: index(f.startedAfterSeq) };
       this.stream = stream;this.attempt=stream;this.turn=alias(this.scope,f.turn);
       this.next = 0;
     } else if (this.stream !== stream || index(f.index) !== this.next) return stale();

@@ -10,7 +10,7 @@ import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
 import { DshInteractions } from './dsh-interactions.js';
-import { control, controlState, type Services } from './dsh-controls.js';
+import { control, controlState, observedTurn, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
@@ -534,11 +534,15 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           }
           if (x.route?.import) return page(x, observation.events, event =>
             projectDsh(x.target.binding_id, event, x.body.tool_details === true));
-          if(x.op==='live.pull')return windows.get(sessionId)?.wait(x.body,signal)??{rebaseline_required:true,reason:'turn_ended'};
-          if(x.op==='live.baseline'){
+          if (x.op === 'live.pull' || x.op === 'live.baseline') {
+            const turn = observedTurn(x.target.binding_id, observation.events);
+            if (x.op === 'live.pull') {
+              return windows.get(sessionId)?.waitFor(turn, x.body, signal) ??
+                { rebaseline_required: true, reason: 'turn_ended' };
+            }
             const live=windows.get(sessionId)??((await host.sessionController.state({sessionId},signal)).running?
               await follow(host,sessionId,windows,deadline):undefined);
-            return live?.baseline(summary(controls.dialogs.peek(sessionId)))??idle();
+            return live?.baselineFor(turn, summary(controls.dialogs.peek(sessionId))) ?? idle();
           }
           if (x.op === 'message.submit') {
             const mode=x.body.mode==='start'?'queue':x.body.mode;
