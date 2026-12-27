@@ -146,7 +146,7 @@ test('DSH discovery only accepts the reviewed kernel and Node engine pairs', () 
   const rule = discovery('dsh');
   const engines = rule.platforms[0].identity.engines;
   const range = '^24.22.3 || >=26.13.1';
-  const reviewed = { '0.3.0-rc.4': range, '0.3.0-rc.5': range };
+  const reviewed = { '0.3.0-rc.4': range, '0.3.0-rc.5': range, '0.4.0-rc.1': range };
   assert.deepEqual(engines.node_by_version, reviewed);
   validateDiscovery('dsh', rule);
   delete engines.node_by_version;
@@ -155,7 +155,9 @@ test('DSH discovery only accepts the reviewed kernel and Node engine pairs', () 
     null, {}, range, { ...reviewed, '*': range }, { ...reviewed, '0.3.0-rc.3': range },
     { '0.3.0-rc.4': range }, { '0.3.0-rc.5': range },
     { ...reviewed, '0.3.0-rc.4': '>=24.9.0' }, { ...reviewed, '0.3.0-rc.5': '>=24.9.0' },
-    { ...reviewed, '0.4.0-alpha.2': range },
+    { '0.3.0-rc.4': range, '0.3.0-rc.5': range }, { '0.4.0-rc.1': range },
+    { ...reviewed, '0.4.0-rc.1': '>=24.9.0' }, { ...reviewed, '0.4.0-alpha.2': range },
+    { ...reviewed, '0.4.0-rc.2': range },
   ]) rejectRule('dsh', p => { p.identity.engines.node_by_version = invalid; });
   rejectRule('dsh', p => { delete p.identity.engines.node; });
 });
