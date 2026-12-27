@@ -48,6 +48,35 @@ function workspaceSnapshot(grants) {
   });
 }
 
+// The managed profile owns its plugin graph. Reuse DSH's selected routes in
+// memory, without copying its patch files, loading user plugins or persisting
+// changes back to the native profile. A provider id is local to one profile.
+export function nativeModelPatches(boot) {
+  if (!boot.resolveProfileDir || !boot.loadOptionalPatches || !boot.PROFILE_PATCH_FILENAME) return [];
+  for (const source of ['desktop','web']) {
+    const path = join(boot.resolveProfileDir(source),boot.PROFILE_PATCH_FILENAME);
+    const rows = boot.loadOptionalPatches('dsh',path);
+    if (!rows) continue;
+    const patches=[];
+    for (const id of ['llm-pi-ai','agent-default-model']) {
+      const name='@deepseek-ai/dsh-'+id;
+      const row=rows.findLast(item=>item?.id===id);
+      if (!row || row.disabled || (row.name && row.name!==name)) continue;
+      const {providers,provider,model,reasoningEffort}=row.config??{};
+      if (id==='llm-pi-ai') {
+        if (providers && typeof providers==='object' && !Array.isArray(providers))
+          patches.push({id,name,config:{providers}});
+      } else if (typeof provider==='string' && typeof model==='string') {
+        patches.push({id,name,config:{provider,model,
+          ...(typeof reasoningEffort==='string' && {reasoningEffort})}});
+      }
+    }
+    // An existing profile may deliberately have no providers enabled.
+    return patches;
+  }
+  return [];
+}
+
 // The harness accepts an application-owned profile independently of DSH_HOME.
 async function worker(c) {
   const {root,anchor,require,version,kernel}=check(c.installation.entry_path);
@@ -69,7 +98,8 @@ async function worker(c) {
   const module=join(plugin,'host.mjs');
   write(module,source);
   if(realpathSync.native(module)!==module||readFileSync(module,'utf8')!==source)throw Error('invalid_request');
-  const profile=boot.loadProfile('dsh',name,anchor,base);
+  const local=boot.loadProfile('dsh',name,anchor,base);
+  const profile={...local,patches:[...nativeModelPatches(boot),...local.patches]};
   let resolve;
   const ready=new Promise(r=>{resolve=r});
   current={c,version,kernel,resolve,tracked:new Set()};
