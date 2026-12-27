@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {mkdirSync,readFileSync,readdirSync,realpathSync,statSync} from 'node:fs';
+import {lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,type BigIntStats} from 'node:fs';
 import {privateTempDirectory} from '@rovewire-labs/common/workspace';
 import {join,relative,sep,isAbsolute} from 'node:path';
 import {inventory,evaluate,provenance} from './store.js';
@@ -36,10 +36,20 @@ export async function qualify(exe:string,home:string,scratch:string,writer?:stri
   if(!delta||!isAbsolute(delta)&&delta!=='..'&&!delta.startsWith('..'+sep))throw new Rejection('invalid_request');
   const initial=statSync(home,{bigint:true});
   if(!initial.isDirectory())throw new Rejection('incompatible_store');
+  const dir=privateTempDirectory(join(scratch,'qualification-'));
+  const created=lstatSync(dir,{bigint:true});
+  try{
+    return await qualifyInDirectory(exe,home,scratch,initial,dir);
+  }finally{
+    const current=lstatSync(dir,{bigint:true,throwIfNoEntry:false});
+    if(current?.isDirectory()&&current.dev===created.dev&&current.ino===created.ino&&
+      current.birthtimeNs===created.birthtimeNs)rmSync(dir,{recursive:true,maxRetries:3});
+  }
+}
+async function qualifyInDirectory(exe:string,home:string,scratch:string,initial:BigIntStats,dir:string){
   const identity=()=>{const s=statSync(exe,{bigint:true});return [s.ino,s.size,s.mtimeNs,s.dev].join('/')};
   const stamp=identity();
   const verify=()=>{if(stamp!==identity())throw new Rejection('incompatible_kernel')};
-  const dir=privateTempDirectory(join(scratch,'qualification-'));
   const env=environment(dir);
   const run=(...args:string[])=>execFileSync(exe,args,{cwd:dir,env,timeout:30000,encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','ignore']});
   const version=versionOf(run('--version'));
