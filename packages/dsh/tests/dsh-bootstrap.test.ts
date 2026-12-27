@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 const { kernelProfile } = await import(new URL('../../../scripts/bootstrap.mjs', import.meta.url).href);
 const legacy = { name: '@deepseek-ai/dsh', version: '0.2.2-rc.5', engines: { node: '>=24.9.0' } };
-const candidates = ['0.3.0-rc.4', '0.3.0-rc.5'].map(version =>
+const candidates = ['0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-rc.1'].map(version =>
   ({ ...legacy, version, engines: { node: '^24.22.3 || >=26.13.1' } }));
 const runtime = (node = '24.24.0') => ({ platform: 'win32', arch: 'x64', versions: { modules: '137', node } });
 
@@ -16,7 +16,7 @@ test('the managed DSH kernel accepts only reviewed versions, runtimes and native
     }
     for (const invalid of [
       { name: 'dsh' }, { version: '0.3.0-rc.3' }, { version: '0.4.0-alpha.2' },
-      { engines: legacy.engines }, { engines: undefined },
+      { version: '0.4.0-rc.2' }, { engines: legacy.engines }, { engines: undefined },
     ]) assert.throws(() => kernelProfile({ ...pkg, ...invalid }, runtime()), /incompatible_kernel/);
   }
   for (const pkg of [legacy, ...candidates]) {

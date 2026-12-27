@@ -41,7 +41,16 @@ type Config = {
   /** Isolated profiles can expose a single provider on hosts without a controller catalog. */
   localCatalog?: Host['sessionController']['modelCatalog'];
 };
-type Workspace = { id: string; path: string; title?: string; sessionIds: string[] };
+type Workspace = { id: string; path?: string; defaultEnvironmentId?: string; title?: string; sessionIds: readonly string[] };
+type Environments = {
+  get(id: string): { id: string; resources: readonly { kind: string; path: string }[] } | undefined;
+};
+type Registry = {
+  environments?: Environments;
+  create(path: string): Promise<Workspace>;
+  list(): Workspace[];
+  get(id: string): Workspace | undefined;
+};
 type SessionSummary = {
   sessionId: string; cwd?: string; updatedAt: number; running?: boolean;
   projections?: { values?: Record<string, unknown> };
@@ -49,7 +58,7 @@ type SessionSummary = {
 type Event = { seq: number; time?: number; type: string; data: unknown };
 type Observation = { header: { cwd?: string; origin?: string }; events: Event[]; [Symbol.dispose](): void };
 type Host = Context & {
-  workspaceRegistry: { create(path:string):Promise<Workspace>; list(): Workspace[]; get(id: string): Workspace | undefined };
+  workspaceRegistry: Registry;
   sessionQuery: { observeSession(id: string): Promise<Observation> };
   sessionController: QueueController & {
     list(input: object, signal: AbortSignal): Promise<{ items: SessionSummary[] }>;
@@ -303,9 +312,28 @@ function opened(config:Config,x:LocalExchange,id:string,title:string,mode:string
     ...(x.body.anchor?{anchor:x.body.anchor,parent_session_id:x.target.session_id}:{})};
 }
 
+// DSH 0.4 can give a session access to every resource in its environment.
+// A single R3 directory grant cannot authorize a second execution root.
+export function workspaceDirectory(registry: Registry, workspace: Workspace): string | undefined {
+  const id = workspace.defaultEnvironmentId;
+  if (id === undefined && !registry.environments) return workspace.path;
+  if (typeof id !== 'string' || !id) return;
+  const env = registry.environments?.get(id);
+  if (env?.id !== id || !Array.isArray(env.resources) || env.resources.length !== 1) return;
+  const resource = env.resources[0];
+  return resource?.kind === 'dir' && typeof resource.path === 'string' ? resource.path : undefined;
+}
+
+function registeredDirectories(registry: Registry) {
+  return registry.list().flatMap(workspace => {
+    const path = workspaceDirectory(registry, workspace);
+    return path ? [{ id: workspace.id, path }] : [];
+  });
+}
+
 // Only current grants can authorize a network lookup. Registry paths and
 // observed session directories both come from the native host.
-export function grantedWorkspaces(grants: NonNullable<Config['grants']>, list: () => Workspace[]) {
+export function grantedWorkspaces(grants: NonNullable<Config['grants']>, list: () => { id: string; path: string }[]) {
   const roots = grants.map(g => g.path);
   const identify = (path: string) => workspaceIdentity(path, roots);
   const visible = new Map<string, string>();
@@ -351,17 +379,26 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
         const access=config.grants?.filter(g=>g.read.includes(peer));
         // Polling a bound session should not resolve every other directory.
         const grants=access?.filter(g=>x.op.startsWith('catalog.')||g.workspace_id===x.target.workspace_id)??[];
-        const {visible,identify}=grantedWorkspaces(grants,()=>host.workspaceRegistry.list());
+        const registry = host.workspaceRegistry;
+        const {visible,identify}=grantedWorkspaces(grants,()=>registeredDirectories(registry));
         const mapped=(id:string)=>access?visible.get(id):id;
         const grant=access?.find(g=>g.workspace_id===x.target.workspace_id);
         if(access&&!x.op.startsWith('catalog.')){
           const write=x.op==='session.bind'?x.body.mode==='continue':isWrite(x.op);
           if(!grant||write&&!grant.write.includes(peer)||x.op==='session.create'&&!grant.create.includes(peer))throw new Rejection('grant_denied');
         }
+        const requireDirectory = (workspace: Workspace) => {
+          const path = workspaceDirectory(registry, workspace);
+          const key = path && identify(path);
+          if (!grant || !key || key !== identify(grant.path) || !config.grants?.includes(grant) ||
+              (grant.valid && !grant.valid())) throw new Rejection('grant_denied');
+          return key;
+        };
         if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
         if(x.op.startsWith('catalog.')||x.op==='session.bind'){
           const c=await catalog(host,signal,mapped,identify);
           check();
+          if (grants.some(g => !config.grants?.includes(g))) throw new Rejection('grant_denied');
           if(x.op==='session.bind'){
             const v=c.sessions.find(v=>v.workspace_id===x.target.workspace_id&&alias(v.workspace_id,v.id)===x.body.native_handle);
             if(!v)throw new Rejection('grant_denied');
@@ -381,15 +418,15 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           let workspaceId=access?Array.from(visible).find(([,w])=>w===x.target.workspace_id)?.[0]:x.target.workspace_id;
           if(!workspaceId&&grant){
             check();
-            const registered=await host.workspaceRegistry.create(grant.path);
+            const registered=await registry.create(grant.path);
             check();
-            const key=identify(registered.path);
-            if(!key||key!==identify(grant.path)||grant.valid&&!grant.valid()||
-              !config.grants?.includes(grant))throw new Rejection('grant_denied');
+            requireDirectory(registered);
             workspaceId=registered.id;
           }
           if(!workspaceId)throw new Rejection('grant_denied');
-          if(!host.workspaceRegistry.get(workspaceId))throw new Rejection('grant_denied');
+          const current = registry.get(workspaceId);
+          if (!current) throw new Rejection('grant_denied');
+          if (grant && registry.environments) requireDirectory(current);
           const sessionId='session-'+scopedId(peer,x.request_id.replaceAll('-',''));
           check();
           const created=await host.sessionController.create({workspaceId,sessionId});
@@ -407,13 +444,26 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
         try {
           check();
           if (observation.header.origin === 'subagent') throw new Rejection('grant_denied');
-          const registered = host.workspaceRegistry.list();
+          const registered = registry.list();
           let workspace = registered.findLast(w => w.sessionIds.includes(sessionId));
           if (!workspace && observation.header.cwd) {
             const key = identify(observation.header.cwd);
-            if (key) workspace = registered.findLast(w => identify(w.path) === key);
+            if (key) workspace = registered.findLast(w => {
+              const path = workspaceDirectory(registry, w);
+              return path && identify(path) === key;
+            });
           }
           if (mapped(workspace?.id ?? '__unregistered') !== x.target.workspace_id) throw new Rejection('grant_denied');
+          if (grant && registry.environments) {
+            if (!workspace) throw new Rejection('grant_denied');
+            const key = requireDirectory(workspace);
+            const cwd = observation.header.cwd;
+            const followed = observation.events.findLast(e => e.type === 'environment/change');
+            if (!cwd || identify(cwd) !== key ||
+                (followed && (!isRecord(followed.data) || followed.data.id !== workspace.defaultEnvironmentId))) {
+              throw new Rejection('grant_denied');
+            }
+          }
           if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
           check();
           const head=String(observation.events.length);
@@ -617,13 +667,26 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
 
 async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>string|undefined=id=>id,
   identify:(path:string)=>string|undefined=workspaceIdentity) {
-  const workspaces = host.workspaceRegistry.list().flatMap(w=>{
+  const registered = host.workspaceRegistry.list();
+  const workspaces = registered.flatMap(w=>{
     const id=mapped(w.id);
-    return id?[{id,path:w.path,sessionIds:w.sessionIds,title:w.title}]:[];
+    const path = id && workspaceDirectory(host.workspaceRegistry, w);
+    return id && path ? [{id,path,nativeId:w.id,sessionIds:w.sessionIds,title:w.title}] : [];
   });
   if(!workspaces.length)return {workspaces:[],sessions:[]};
   const sessions = await host.sessionController.list({}, signal);
-  const membership = new Map<string, string>();
+  if (host.workspaceRegistry.environments) {
+    // Listing the session store can outlive a change of environment resources.
+    for (const workspace of workspaces) {
+      const current = host.workspaceRegistry.get(workspace.nativeId);
+      if (!current || workspaceDirectory(host.workspaceRegistry, current) !== workspace.path) {
+        throw new Rejection('grant_denied');
+      }
+    }
+  }
+  const membership = new Map<string, string | undefined>();
+  // Do not recover a hidden workspace through another workspace's matching cwd.
+  for (const w of registered) for (const id of w.sessionIds) membership.set(id, undefined);
   const byPath = new Map<string, string>();
   const identities=new Map<string,string>();
   const lookup=(path:string)=>{
@@ -641,7 +704,9 @@ async function catalog(host: Host, signal: AbortSignal, mapped:(id:string)=>stri
   return {
     workspaces: workspaces.map((workspace) => ({ id: workspace.id, path: workspace.path, title: workspace.title })),
     sessions: sessions.items.map((session) => {
-      const workspace = membership.get(session.sessionId) ?? (session.cwd ? lookup(session.cwd) : undefined);
+      const directory = () => session.cwd ? lookup(session.cwd) : undefined;
+      let workspace = membership.has(session.sessionId) ? membership.get(session.sessionId) : directory();
+      if (workspace && host.workspaceRegistry.environments && workspace !== directory()) workspace = undefined;
       const projection = session.projections?.values?.title;
       const title = isRecord(projection) ? projection.title : projection;
       return {

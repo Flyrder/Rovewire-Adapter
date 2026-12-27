@@ -10,7 +10,7 @@ const requiredServices = ['workspaceRegistry', 'sessionQuery', 'sessionControlle
 // The packaged runtime and the kernel must be a qualified pair. The CLI's
 // broader engines range alone cannot establish native PTY compatibility.
 export function kernelProfile(pkg, runtime) {
-  const separateModels = pkg.version === '0.3.0-rc.4' || pkg.version === '0.3.0-rc.5';
+  const separateModels = ['0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-rc.1'].includes(pkg.version);
   const supported = separateModels
     ? runtime.versions.node === '24.24.0' && pkg.engines?.node === '^24.22.3 || >=26.13.1'
     : pkg.version === '0.2.2-rc.5' && ['24.17.0', '24.22.1', '24.24.0'].includes(runtime.versions.node);
@@ -81,7 +81,7 @@ async function worker(c) {
   const port=await ready;
   process.on('message',async msg=>{
     if(msg.inventory){
-      process.send({items:current.registry.list().map(w=>({path:w.path,count:w.sessionIds.length}))});
+      process.send({items:current.inventory()});
       return;
     }
     if(msg.busy){
@@ -109,14 +109,18 @@ async function worker(c) {
 let current;
 export async function apply(ctx){
   const {c,version,kernel,resolve}=current;
-  const {apply:install}=await import('./dist/dsh-host.js');
+  const {apply:install, workspaceDirectory}=await import('./dist/dsh-host.js');
   const localCatalog=()=>kernel.catalog(ctx);
   const catalog=await localCatalog();
   if(!catalog.routableProviders?.length){
     process.send({error:'credentials_required'});
     throw Error('credentials_required');
   }
-  current.registry=ctx.workspaceRegistry;
+  const registry = ctx.workspaceRegistry;
+  current.inventory = () => registry.list().flatMap(workspace => {
+    const path = workspaceDirectory(registry, workspace);
+    return path ? [{ path, count: workspace.sessionIds.length }] : [];
+  });
   current.controller=ctx.sessionController;
   current.config={track:id=>current.tracked.add(id),hostRef:c.host_ref,version,localCatalog,tokenFile:c.token_file,port:c.listen.port,grants:workspaceSnapshot(c.workspaces),ready:resolve};
   await install(ctx,current.config);
