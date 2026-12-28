@@ -115,6 +115,10 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
     rows.push(sample);
   }
   rows.push(record(key, 'message.committed', key, message, time));
+  if (m.role === 'assistant' && (m.stopReason === 'aborted' || m.stopReason === 'stop')) {
+    const status = m.stopReason === 'aborted' ? 'interrupted' : 'completed';
+    rows.push(record(alias(key,status),'turn.changed',key,{turn_id:key,status},time));
+  }
   return rows;
 }
 

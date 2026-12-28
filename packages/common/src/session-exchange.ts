@@ -170,14 +170,47 @@ export function state(x: LocalExchange, busy: boolean | undefined, watermark: st
 
 // Only explicit presentation fields cross the connector. Never serialize
 // provider metadata, signatures, arbitrary extension details or binary blobs.
+export function sensitiveToolText(text: string) {
+  return /(?:authorization|api[_-]?key|access[_-]?token|password|secret)[^a-z0-9]{0,5}[:=]|bearer\s+\S+|sk-[a-z0-9_-]{16,}/i.test(text);
+}
+
 function bounded(value: unknown, allowed: boolean) {
   if (value == null) return 'not_recorded';
   if (!allowed) return 'restricted';
   if(!fits(value,32768))return 'restricted';
   const encoded = JSON.stringify(value);
   if (Buffer.byteLength(encoded) > 32768 ||
-      /(?:authorization|api[_-]?key|access[_-]?token|password|secret)[^a-z0-9]{0,5}[:=]|bearer\s+\S+|sk-[a-z0-9_-]{16,}/i.test(encoded)) return 'restricted';
+      sensitiveToolText(encoded)) return 'restricted';
   return 'available';
+}
+
+// R3 imports use the Gateway's resolved binding, never an opt-in field in
+// the client request. Hosts must independently check the current workspace.
+export function toolDetailsAllowed(x: LocalExchange, writer: boolean): boolean {
+  return writer && x.route?.import === true && x.route.mode === 'continue';
+}
+
+// Project detached frames or journal pages, never the shared writer's copy.
+// Traverse only protocol containers. Tool internals are an allow-list.
+export function toolView<T extends object>(result: T, allowed: boolean): T {
+  if (allowed) return result;
+  const view = structuredClone(result);
+  function restrict(block: unknown) {
+    if (!row(block)) return;
+    if (row(block.tool)) {
+      const {call_id, name, phase, status, duration_ms} = block.tool;
+      block.tool = {call_id, name, phase, status, arguments_state:'restricted',
+        ...(duration_ms !== undefined && {duration_ms})};
+      block.availability = 'restricted';
+    }
+    if (row(block.payload)) restrict(block.payload);
+    for (const key of ['records','events','frames','blocks']) {
+      const list = block[key];
+      if (Array.isArray(list)) list.forEach(restrict);
+    }
+  }
+  restrict(view);
+  return view;
 }
 
 export function toolArguments(value: unknown, allowed: boolean) {
@@ -221,8 +254,8 @@ function durable(r:Row):Row{
     const blocks=p.content.filter(row).map((v,i)=>{
       const kind=['text','reasoning','tool_call'].includes(String(v.type))?v.type:'text';
       const block={block_id:v.id,kind,order:String(i),revision,truncated:false};
-      if(kind==='tool_call')return {...block,availability:'restricted',tool:{
-        name:v.name??'tool',phase:'start',call_id:v.call_id,status:'proposed',arguments_state:'restricted'}};
+      if(kind==='tool_call')return {...block,availability:'not_recorded',tool:{
+        name:v.name??'tool',phase:'start',call_id:v.call_id,status:'proposed',arguments_state:'not_recorded'}};
       return {...block,...(typeof v.text==='string'?{text:v.text,availability:'available'}:{availability:'restricted'})};
     });
     return {...r,payload:{message_id:p.message_id,role:p.role,blocks}};
@@ -235,14 +268,26 @@ function durable(r:Row):Row{
   }
   if(['tool.changed','tool.result'].includes(String(r.kind))&&p.call_id){
     const end=r.kind==='tool.result';
-    const output=Array.isArray(p.content)?p.content.filter(row).map(v=>v.text).join(''):'';
+    const args = p.arguments_state === 'available' && p.arguments != null ? 'available'
+      : p.arguments_state === 'not_recorded' || end && p.arguments_state == null ? 'not_recorded' : 'restricted';
+    const availability = p.availability === 'restricted' || Array.isArray(p.availability) ? 'restricted'
+      : p.availability === 'not_recorded' ? 'not_recorded' : 'available';
+    const lines = Array.isArray(p.content) ? p.content.filter(row).map(v => v.text).filter(v => typeof v === 'string') : [];
+    if (row(p.error)) {
+      // These fields have already passed the same size and sensitivity checks as tool text.
+      const error = [p.error.name, p.error.code, p.error.reason].filter(v => v != null).join(' · ');
+      if (error && !lines.includes(error)) lines.push(error);
+    }
+    const output = availability === 'available' ? lines.join('\n') : '';
     return {...r,payload:{block_id:r.entity_id,order:'0',revision,truncated:false,kind:end?'tool_result':'tool_call',
-      availability:p.availability==='restricted'?'restricted':'available',tool:{call_id:p.call_id,name:p.name??'tool',
-        phase:end?'end':'start',status:p.status??'unknown',arguments_state:p.arguments_state==='available'?'available':'restricted',
-        ...(p.arguments_state==='available'?{arguments:JSON.stringify(p.arguments)}:{}),...(output?{output}:{})}}};
+      availability,tool:{call_id:p.call_id,name:p.name??'tool',
+        phase:end?'end':'start',status:p.status??'unknown',arguments_state:args,
+        ...(Number.isSafeInteger(p.duration_ms) && Number(p.duration_ms)>=0 ? {duration_ms:String(p.duration_ms)} : {}),
+        ...(args==='available'?{arguments:JSON.stringify(p.arguments)}:{}),...(output?{output}:{})}}};
   }
   if(r.kind==='projection.changed'&&p.key==='native_turn'&&row(p.value))
-    return {...r,kind:'turn.changed',payload:{turn_id:r.entity_id,status:p.value.phase==='started'?'running':'completed'}};
+    return {...r,kind:'turn.changed',payload:{turn_id:r.entity_id,
+      status:p.value.phase==='started'?'running':p.value.status??'unknown'}};
   if(!['turn.changed','message.committed','usage.updated','changes.updated','tool.execution','interaction.closed'].includes(String(r.kind)))
     return {...r,kind:'gap.recorded',payload:{path:p.path??'/'+String(p.key??r.kind),code:'adaptation_incomplete',
       disposition:'restricted',required:false,recoverable:false}};

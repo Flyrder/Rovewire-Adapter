@@ -1,6 +1,18 @@
 import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } from '@rovewire-labs/common/session-exchange';
 
-export function projectDsh(scope: string, event: { seq: number; time?: number; type: string; data: unknown }, details = false): Row[] {
+type NativeEvent = { seq: number; time?: number; type: string; data: unknown };
+
+// Match observedTurn's control target. DSH sequence numbers index the
+// observation. Search only the current turn, including across a page cut.
+function turnStart(events: readonly NativeEvent[], end: NativeEvent, turn: unknown) {
+  for (let i=end.seq-1; i>=0 && events[i]; i--) {
+    const entry=events[i]!;
+    if (entry.type === 'turn/end') break;
+    if (entry.type === 'turn/start') return row(entry.data) && entry.data.turn === turn ? entry.seq : undefined;
+  }
+}
+
+export function projectDsh(scope: string, event: NativeEvent, details = false, events: readonly NativeEvent[] = []): Row[] {
   const { type, data, time } = event;
   if (!row(data)) return [];
   const key = alias(scope, event.seq, type);
@@ -65,9 +77,15 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
     }
   } else if (['turn/start', 'turn/end', 'step/start', 'step/end'].includes(type)) {
     const name = type.startsWith('step') ? 'step' : 'native_turn';
-    const entity = ref(name, [data.turn, data.step]);
+    const start = type === 'turn/start' ? event.seq : type === 'turn/end' ? turnStart(events,event,data.turn) : undefined;
+    const entity = start !== undefined ? alias(scope,'turn',start,data.turn) : ref(name, [data.turn, data.step]);
+    const reason = row(data.reason) ? data.reason.kind : undefined;
+    const status = reason === 'completed' ? 'completed'
+      : reason === 'aborted' ? 'interrupted'
+      : reason === 'error' || reason === 'blocked' ? 'failed' : 'unknown';
     rows.push(record(key, 'projection.changed', entity, { key: name, revision: String(event.seq + 1),
-      freshness: 'cached', value: { id: entity, phase: type.endsWith('start') ? 'started' : 'ended' } }, time));
+      freshness: 'cached', value: { id: entity, phase: type.endsWith('start') ? 'started' : 'ended',
+        ...(type === 'turn/end' && {status}) } }, time));
   } else {
     const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? String(v) : undefined;
     const label = (v: unknown) => typeof v === 'string' && v.length <= 256 && !/[\u0000-\u001f]/.test(v) ? v : undefined;

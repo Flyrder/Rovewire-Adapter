@@ -67,8 +67,10 @@ function toolSnapshot(update, previous = {}) {
   // Kimi initially sends the arguments as content. Only a sparse patch
   // inherits that text. An empty or withheld replacement must also clear
   // the live window, which retains its previous output on omission.
-  const output = Array.isArray(update.content) || update.rawOutput != null
-    ? display(text ?? update.rawOutput) ?? '' : previous.output;
+  const error = typeof update.error === 'string' ? update.error : update.error?.message;
+  const output = Array.isArray(update.content) || update.rawOutput != null || status === 'failed' && update.error != null
+    ? display(text ?? update.rawOutput ?? (status === 'failed' && typeof error === 'string' ? error : undefined)) ?? ''
+    : previous.output;
   const paths = Array.isArray(update.locations) && available(update.locations)
     ? update.locations.flatMap(v => nonempty(v?.path) ? [v.path] : []) : previous.paths;
   const hasDiff = Array.isArray(update.content) && update.content.some(part => part?.type === 'diff');
@@ -100,14 +102,15 @@ export class TurnEvents {
     // Kilo and OpenCode may send a write's only diff with the permission
     // request, even before tool_call. Keep the sanitized preview separate
     // from the prompt text until a native status confirms completion.
-    if (previous) previous.diffs = item.diffs;
-    else if (item.diffs?.length && nonempty(tool.toolCallId) && this.#tools.size < 256) {
-      this.#tools.set(tool.toolCallId, { diffs:item.diffs });
-    }
-    if (previous?.status && item.args !== previous.args) {
-      // request_permission itself can carry a newer argument patch.
-      previous.args = item.args;
-      this.emit({ type:'tool', id:tool.toolCallId, name:previous.name, status:previous.status, ...item.args });
+    if (previous) {
+      previous.diffs = item.diffs;
+      if (item.args !== previous.args) {
+        previous.args = item.args;
+        if (previous.status) this.emit({ type:'tool', id:tool.toolCallId, name:previous.name, status:previous.status, ...item.args });
+      }
+    } else if ((item.args || item.diffs?.length) && nonempty(tool.toolCallId) && this.#tools.size < 256) {
+      // Some hosts send the only arguments with approval, before tool_call.
+      this.#tools.set(tool.toolCallId, { args:item.args, diffs:item.diffs });
     }
     const title = item.title || item.name;
     const input = item.args?.inputRestricted ? '[Tool arguments withheld]' : item.args?.input;

@@ -15,7 +15,7 @@ import { DshWindow } from './dsh-live.js';
 import { projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import {
-  isWrite, exchange, page, commandPage, respond as replyR3, receipt, entry, status, alias,
+  isWrite, exchange, page, toolDetailsAllowed, commandPage, respond as replyR3, receipt, entry, status, alias,
   Rejection, type Row, type LocalExchange,
 } from '@rovewire-labs/common/session-exchange';
 import { isRecord } from '@rovewire-labs/common/json';
@@ -249,10 +249,11 @@ export function capabilities(config?:Config){
   return manifest({host:config?.hostRef??'dsh:local',version:config?.version??'controller',adapter:'0.0.1',explicit:true,content:['text','image'],
     enabled:[...reads,...resources,'session.create','session.rename','session.archive','state.wait','message.submit',
       'attempt.retry','attempt.cancel','queue.update','interaction.claim','interaction.read','interaction.respond',
-      'input.candidates','command.invoke','model.list','model.select','permission.list','permission.select','changes.summary','changes.diff',
+      'input.candidates','command.invoke','model.list','model.select','reasoning.select','permission.list','permission.select','changes.summary','changes.diff',
       'session.fork','session.clone','agent.list','agent.start','agent.send','agent.interrupt','job.list','job.cancel','plan.update'],
     features:{'message.submit':lanes('queue','steer'),'queue.update':{modes:['edit','remove','steer']},
-      'model.select':{scopes:['session_and_host_default']},'permission.select':{scopes:['session']},
+      'model.select':{scopes:['session_and_host_default']},'reasoning.select':{scopes:['session_and_host_default']},
+      'permission.select':{scopes:['session']},
       'input.candidates':{kinds:['file','command']}}});
 }
 async function follow(host: Host, id: string, windows: Map<string, DshWindow>, deadline: RpcDeadline) {
@@ -480,7 +481,21 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             if (child.sessionId === sessionId || !SESSION_ID.test(child.sessionId)) throw new Rejection('outcome_unknown');
             return opened(controls.config,x,child.sessionId,'','continue','0');
           }
-          if(['model.select','permission.list','permission.select','input.candidates','command.invoke'].includes(x.op)){
+          const catalogForSession = async () => {
+            if (host.sessionController.modelCatalog) return host.sessionController.modelCatalog();
+            if (controls.localCatalog) return controls.localCatalog();
+            throw new Rejection('unsupported_capability');
+          };
+          if(['model.select','reasoning.select','permission.list','permission.select','input.candidates','command.invoke'].includes(x.op)){
+            if (x.op === 'reasoning.select') {
+              // DSH applies effort via selectModel. Never use it to change the underlying model.
+              const { provider_id, model_id, reasoning_effort } = x.body;
+              const catalog = await catalogForSession();
+              check();
+              const target = catalog.groups.find(g => g.id === provider_id)?.models.find(m => m.id === model_id);
+              if (typeof provider_id !== 'string' || !catalog.routableProviders.includes(provider_id) ||
+                  !target?.reasoning?.efforts.some(e => e.id === reasoning_effort)) throw new Rejection('unsupported_semantics');
+            }
             const current=await host.sessionController.state({sessionId},signal);
             check();
             const dir=directory(host,sessionId,observation.events);
@@ -502,8 +517,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
                 return {receipt:receipt(x),current:value,revision:value.revision,scope_effect:x.body.scope};
               } finally { fresh[Symbol.dispose](); }
             }else{
-              const r:Row=await dir.invoke({...x,body:x.op==='model.select'?{scope:x.body.scope,model:{
-                provider:x.body.provider_id,model_id:x.body.model_id}}:x.body},signal,current.running);
+              const body = x.op === 'model.select' || x.op === 'reasoning.select' ? {
+                scope:x.body.scope, model:{provider:x.body.provider_id, model_id:x.body.model_id},
+                ...(x.op === 'reasoning.select' && {reasoning_effort:x.body.reasoning_effort}),
+              } : x.body;
+              const r:Row=await dir.invoke({...x,body},signal,current.running);
               if(Array.isArray(r.candidates)){
                 const items=r.candidates.map(({type,...v})=>v);
                 return x.body.kind === 'command' ? commandPage(x, items) : {items,has_more:false};
@@ -513,17 +531,16 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
                 return {receipt:receipt(x),command_id:x.body.command_id};
               }
             }
-            const value=selected();
+            const value=metadata(directory(host,sessionId,observation.events)).model;
             return {receipt:receipt(x),current:value,revision:value.revision,scope_effect:x.body.scope};
           }
           if (x.op === 'model.list') {
-            const readCatalog = host.sessionController.modelCatalog ? () => host.sessionController.modelCatalog!() : controls.localCatalog;
-            if (!readCatalog) throw new Rejection('unsupported_capability');
             const page = x.body.page ?? '0';
             if (typeof page !== 'string' || !/^(0|[1-9][0-9]{0,6})$/.test(page)) throw new Rejection('stale_cursor');
             const start = Number(page);
-            const catalog = await readCatalog();
-            const models = catalog.groups.flatMap(g => g.models.map(m => ({
+            const catalog = await catalogForSession();
+            const groups = catalog.groups.filter(g => x.body.provider_id === undefined || x.body.provider_id === g.id);
+            const models = groups.flatMap(g => g.models.map(m => ({
               provider_id:g.id,model_id:m.id,label:m.name, available: catalog.routableProviders.includes(g.id),
               efforts:m.reasoning?.efforts.map(e=>e.id)??[],...(m.reasoning?.defaultEffort?{default_effort:m.reasoning.defaultEffort}:{})
             })));
@@ -532,8 +549,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             return {providers:catalog.groups.map(g=>({provider_id:g.id,label:g.id,configured:catalog.routableProviders.includes(g.id),is_default:false})),models: models.slice(start, start + 64), has_more: more, ...(more ? { next: String(start + 64) } : {}),
               failures: catalog.failures.map(f => ({ provider_id:f.id, code: 'unavailable' })) };
           }
-          if (x.route?.import) return page(x, observation.events, event =>
-            projectDsh(x.target.binding_id, event, x.body.tool_details === true));
+          if (x.route?.import) {
+            const details = toolDetailsAllowed(x, grant?.write.includes(peer) === true &&
+              config.grants?.includes(grant) === true && (!grant.valid || grant.valid()));
+            return page(x, observation.events, event => projectDsh(x.target.binding_id, event, details, observation.events));
+          }
           if (x.op === 'live.pull' || x.op === 'live.baseline') {
             const turn = observedTurn(x.target.binding_id, observation.events);
             if (x.op === 'live.pull') {

@@ -203,14 +203,20 @@ export function emitRows(turn, rows, emit) {
     } else if (row.kind === 'toolCall') {
       const status = toolStates[row.status];
       if (!status || !row.toolCallId || !row.toolName) continue;
-      if (last?.row === row && last.status === status &&
-          last.inputText === row.inputText && last.outputText === row.output?.text) continue;
-      const input = display(row.input ?? row.inputText);
-      const output = display(row.output?.text);
-      turn.sent.set(key, { row, inputText: row.inputText, outputText: row.output?.text, status, input, output });
-      if (last?.status === status && last.input === input && last.output === output) continue;
+      const hasInput = Object.hasOwn(row,'input') || Object.hasOwn(row,'inputText');
+      const input = hasInput ? display(row.input ?? row.inputText) : last?.input;
+      const inputRestricted = hasInput ? input === undefined : last?.inputRestricted;
+      const failed = status === 'failed' && row.error != null;
+      const reason = typeof row.error === 'string' ? row.error : row.error?.message;
+      const output = Object.hasOwn(row,'output') || failed
+        ? display(row.output?.text ?? (failed && typeof reason === 'string' ? reason : undefined)) ?? ''
+        : last?.output;
+      if (last?.status === status && last.input === input && last.output === output &&
+          last.inputRestricted === inputRestricted) continue;
+      turn.sent.set(key, { status, input, inputRestricted, output });
       const event = { type: 'tool', id: row.toolCallId, name: row.toolName, status,
-        ...(input && { input }), ...(output && { output }) };
+        ...(inputRestricted ? {inputRestricted:true} : input !== undefined && {input}),
+        ...(output !== undefined && { output }) };
       emit(event);
       const diff = row.output?.display;
       if (status === 'completed' && diff?.kind === 'file_diff' && !diff.truncated) {

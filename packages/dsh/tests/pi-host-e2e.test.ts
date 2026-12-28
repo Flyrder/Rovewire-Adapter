@@ -729,9 +729,9 @@ test('R3 paired requester to DSH controller through real Gateway', {
       return proxy;
     },
   });
-  let selected = { provider: 'provider', model: 'previous' };
+  let selected: { provider:string; model:string; reasoningEffort?:string } = { provider: 'provider', model: 'previous' };
   Object.assign(agent, { model: { current: () => selected } });
-  ctx.sessionController.selectModel = async ({ provider, model }: Record_) => ({ selected: selected = { provider, model } });
+  ctx.sessionController.selectModel = async ({ provider, model, reasoningEffort }: Record_) => ({ selected: selected = { provider, model, reasoningEffort } });
   const contributed = 'plugin-' + randomUUID();
   const calls: string[] = [];
   ctx.commands = { list: () => [{ name: contributed, description: 'demo' }],
@@ -749,7 +749,7 @@ test('R3 paired requester to DSH controller through real Gateway', {
     gatewayCommand: bridge + suffix,
     gatewayArgs: [fixture + suffix, join(state, 'gateway.json'), join(state, 'requester.json')],
     env: { ROVEWIRE_R3_CONTROL_GRANTS: JSON.stringify([{ peer: identity,
-      workspace: WS, host: 'dsh:local', operations:['model.list','input.candidates','interaction.read','interaction.claim','permission.list','permission.select','queue.update','model.select','command.invoke','session.archive','session.clone','agent.list','agent.start',
+      workspace: WS, host: 'dsh:local', operations:['model.list','input.candidates','interaction.read','interaction.claim','permission.list','permission.select','queue.update','model.select','reasoning.select','command.invoke','session.archive','session.clone','agent.list','agent.start',
         'agent.send','agent.interrupt','job.list','job.cancel','plan.update','interaction.respond','attempt.retry','attempt.cancel'] }]),
       ROVEWIRE_TEST_DSH_ADDRESS: '127.0.0.1:' + port },
     identity, requestTimeoutMs: 30000, connectTimeoutMs: 30000,
@@ -782,6 +782,20 @@ test('R3 paired requester to DSH controller through real Gateway', {
   agent.status="idle";
   await call(bound,'model.select',{provider_id:'provider',model_id:'m',scope:'session_and_host_default'},{entity_revision:view.model.revision});
   assert.equal(selected.model,'m');
+  assert.deepEqual((await call(bound,'model.list',{provider_id:'missing'})).models,[]);
+  const before = (await call(bound,'state.read')).model;
+  const effort = {provider_id:'provider', model_id:'m', scope:'session_and_host_default', reasoning_effort:'high'};
+  const match = {entity_revision:before.revision};
+  await assert.rejects(call(bound,'reasoning.select',{...effort,reasoning_effort:'medium'},match),{code:'unsupported_semantics'});
+  await assert.rejects(call(bound,'reasoning.select',{...effort,model_id:'previous'},match),{code:'unsupported_semantics'});
+  assert.equal(selected.reasoningEffort,undefined);
+  const changed = await call(bound,'reasoning.select',effort,match);
+  assert.equal(changed.current.reasoning_effort,'high');
+  assert.equal(changed.scope_effect,'session_and_host_default');
+  assert.equal(selected.reasoningEffort,'high');
+  assert.deepEqual((await call(bound,'state.read')).model,changed.current);
+  await assert.rejects(call(bound,'reasoning.select',effort,match),{code:'stale_revision'});
+  assert.equal(prompts.length,0);
   const jobs=await call(bound,'job.list');
   assert.equal(jobs.jobs.length,1);
   const job=jobs.jobs[0];

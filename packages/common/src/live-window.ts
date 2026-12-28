@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Rejection,type Row } from './session-exchange.js';
+import { Rejection,sensitiveToolText,type Row } from './session-exchange.js';
 import { summary } from './manifest.js';
 
 const enc=(v:unknown)=>Buffer.byteLength(JSON.stringify(v));
@@ -61,9 +61,24 @@ export class TurnWindow {
     const old=this.blocks.get(id);
     const tool:Row={arguments_state:'not_recorded',...old?.tool as Row,call_id:id,name:tail(name||'restricted',256),phase,status};
     let truncated=phase!=='start'&&!old;
+    const previous=old?.tool as Row|undefined;
+    const hideArgs=fields.arguments_state==='restricted'||previous?.arguments_state==='restricted';
+    const output=fields.output_delta !== undefined && typeof fields.output_delta==='string'
+      ? String(previous?.output??'')+fields.output_delta : fields.output;
+    const hideOutput=fields.output_state==='restricted'||old?.availability==='restricted'||
+      (typeof output==='string' && sensitiveToolText(output));
+    // No pull after a withdrawal may replay an older frame with that data.
+    if ((hideArgs && previous?.arguments!=null)||(hideOutput && previous?.output!=null)) {
+      this.frames.length=0;
+      this.ringBytes=0;
+    }
     for(const field of ['arguments','output']){
-      const value=fields[field];
-      if(field==='arguments' && fields.arguments_state==='restricted'){
+      const value=field==='output'?output:fields[field];
+      if(field==='output' && hideOutput){
+        delete tool.output;
+        continue;
+      }
+      if(field==='arguments' && hideArgs){
         delete tool.arguments;
         tool.arguments_state='restricted';
         continue;
@@ -76,7 +91,7 @@ export class TurnWindow {
     if(fields.duration_ms!==undefined)tool.duration_ms=String(fields.duration_ms);
     if(Number.isSafeInteger(fields.exit_code))tool.exit_code=fields.exit_code;
     this.set(id,{block_id:id,kind:'tool_execution',order:old?.order??String(this.order++),tool,
-      revision:String(this.sequence+1),availability:'available',truncated},'tool.execution');
+      revision:String(this.sequence+1),availability:hideOutput?'restricted':'available',truncated},'tool.execution');
   }
   private set(id:string,b:Row,kind:string,payload:Row=b){
     if(!id||Buffer.byteLength(id)>256){this.lost=true;return}

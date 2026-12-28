@@ -14,6 +14,8 @@ export async function history(reader:ReadApi,threadId:string){
       const code=providerFailure(message);
       const known=code!=='provider_unavailable'||/provider|model|upstream|\b50[023]\b/i.test(message??'');
       items.push({turn:turn.id,failure:known?code:'execution_failed'});
+    } else if(turn.status==='interrupted'||turn.status==='completed'){
+      items.push({turn:turn.id,terminal:turn.status});
     }
   }
   return items;
@@ -27,6 +29,10 @@ export function importPage(x:LocalExchange,items:Native[]){
     if(reason)return {resync_required:true,reason,head:head(items)};
   }
   const result=page({...x,route:{...x.route,checkpoint:prev?.cursor}},items,v=>{
+    if(v.terminal){
+      const key=alias(v.turn,'end');
+      return [record(key,'turn.changed',key,{turn_id:key,status:v.terminal})];
+    }
     if(!v.failure)return project(v.item,v.turn);
     const key=alias(v.turn,'failed');
     const failure=record(key,'turn.changed',key,{turn_id:key,status:'failed'});

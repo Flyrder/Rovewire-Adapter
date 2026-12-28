@@ -5,7 +5,7 @@ import {join,relative,isAbsolute} from 'node:path';
 import {realpathSync} from 'node:fs';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {TurnWindow,Windows,idle} from '@rovewire-labs/common/live-window';
-import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from '@rovewire-labs/common/session-exchange';
+import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,toolView,type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {head,history,importPage} from './history.js';
 import {model,models} from './models.js';
 import {namedProfile,policy,profiles} from './permissions.js';
@@ -408,9 +408,9 @@ export class Host{
     }
     if(op==='live.baseline'){
       const pending=feed?.cards.list()??[];
-      return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
+      return toolView(windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle(),writable);
     }
-    if(op==='live.pull')return windows.current(id)?.wait(body,signal)??{rebaseline_required:true,reason:'turn_ended'};
+    if(op==='live.pull')return toolView(await windows.current(id)?.wait(body,signal)??{rebaseline_required:true,reason:'turn_ended'},writable&&space.write.includes(peer));
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
@@ -418,7 +418,7 @@ export class Host{
     const items=fresh?[]:await history(reader,id);
     checkDeadline(signal);
     if(items.length)this.journal.put({saved:true},'persisted',id);
-    if(x.route?.import)return importPage(x,items);
+    if(x.route?.import)return toolView(importPage(x,items),writable&&space.write.includes(peer));
     const current=head(items);
     const shared=this.install.sharedEndpoint&&!w?.active&&t.status?.type==='active'
       ?await nativeTurn(reader,id):undefined;

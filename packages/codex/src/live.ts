@@ -4,14 +4,14 @@ import {Interactions} from './interactions.js';
 import {Changes} from './changes.js';
 import type {Writer} from './writer-pool.js';
 import type {Native} from './rpc.js';
-import {tool} from './projection.js';
-import {toolArguments} from '@rovewire-labs/common/session-exchange';
+import {reasoningSummary,tool} from './projection.js';
 
 export class Feed{
   readonly cards:Interactions;
   readonly changes=new Changes();
   private readonly wake=new Set<()=>void>();
   private readonly tools=new Map<string,string>();
+  private readonly summaryParts=new Map<string,number>();
   constructor(readonly writer:Writer,readonly windows:Windows,private readonly shared=false){
     this.cards=new Interactions(writer.rpc,n=>{writer.pending=n;writer.refresh();this.changed()});
   }
@@ -26,7 +26,7 @@ export class Feed{
       signal?.addEventListener('abort',end,{once:true});
     });
   }
-  close(){this.cards.close();this.windows.delete(this.writer.key);this.tools.clear();this.changed()}
+  close(){this.cards.close();this.windows.delete(this.writer.key);this.tools.clear();this.summaryParts.clear();this.changed()}
   push(method:string,p:Native,id?:number|string){
     const w=this.writer;
     if(w.closed)return;
@@ -83,22 +83,32 @@ export class Feed{
     if(method==='turn/diff/updated')this.changes.capture(w.turn,undefined,p.diff);
     if(method==='item/fileChange/patchUpdated')this.changes.capture(w.turn,p.changes);
     if(method==='item/agentMessage/delta'||method==='item/plan/delta')window.text(p.itemId,'text',p.delta);
-    if(method==='item/reasoning/summaryTextDelta'||method==='item/reasoning/textDelta')window.text(p.itemId,'reasoning',p.delta);
+    if(method==='item/reasoning/summaryTextDelta' && typeof p.delta==='string' && p.delta){
+      const index = p.summaryIndex ?? 0;
+      const prior = this.summaryParts.get(p.itemId);
+      if(prior != null || this.summaryParts.size < 256)this.summaryParts.set(p.itemId,index);
+      window.text(p.itemId,'reasoning',(prior!=null && prior!==index?'\n':'')+p.delta);
+    }
     if(method==='item/commandExecution/outputDelta'&&this.tools.has(p.itemId)){
-      const output=toolArguments(p.delta,true);
-      if(output.arguments_state==='available')window.tool(p.itemId,this.tools.get(p.itemId)!,'update','running',{output:p.delta});
+      if(typeof p.delta==='string')window.tool(p.itemId,this.tools.get(p.itemId)!,'update','running',{output_delta:p.delta});
     }
     if(method==='item/started'||method==='item/completed'){
       const v=p.item;
       const end=method==='item/completed';
       if(['agentMessage','plan'].includes(v.type))window.text(v.id,'text',v.text??'',false);
-      else if(v.type==='reasoning')window.text(v.id,'reasoning',[...(v.summary??[]),...(v.content??[])].join('\n'),false);
+      else if(v.type==='reasoning'){
+        const summary=reasoningSummary(v);
+        if(summary || !end || !this.summaryParts.has(v.id))window.text(v.id,'reasoning',summary,false,!summary && end);
+        if(end)this.summaryParts.delete(v.id);
+      }
       else if(v.type!=='userMessage'){
         if(v.type==='fileChange')this.changes.capture(w.turn,v.changes);
         const fields=tool(v,end);
         if(end)this.tools.delete(v.id);
         else if(this.tools.size<256)this.tools.set(v.id,fields.name);
-        window.tool(v.id,fields.name,end?'end':'start',fields.status,fields);
+        const finalOutput = v.aggregatedOutput ?? v.output;
+        window.tool(v.id,fields.name,end?'end':'start',fields.status,
+          finalOutput!=null && fields.output==null ? {...fields,output_state:'restricted'} : fields);
       }
     }
     this.changed();

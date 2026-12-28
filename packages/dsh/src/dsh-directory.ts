@@ -28,7 +28,7 @@ type Services = {
     diff(id: string, seq: number, index: number, signal: AbortSignal): Promise<Row | undefined>;
   };
   sessionController: {
-    selectModel?(input: { sessionId: string; provider: string; model: string }): Promise<{ selected: { provider: string; model: string } }>;
+    selectModel?(input: ModelChoice & { sessionId: string }): Promise<{ selected: ModelChoice }>;
   };
 };
 
@@ -89,16 +89,24 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     const receipt = { receipt_id, state: 'completed' };
     const unsupported = (): never => { throw new Rejection('unsupported_capability'); };
     const invalid = (): never => { throw new Rejection('unsupported_semantics'); };
-    if (x.op === 'model.select') {
+    if (x.op === 'model.select' || x.op === 'reasoning.select') {
       if (!controller?.selectModel) return unsupported();
       const m = body.model;
       if (body.scope !== 'session_and_host_default' || !row(m) || Object.keys(m).length !== 2 ||
           typeof m.provider !== 'string' || typeof m.model_id !== 'string') return invalid();
       if (busy) throw new Rejection('session_busy');
-      const { selected } = await controller.selectModel({ sessionId, provider: m.provider, model: m.model_id });
+      const choice: ModelChoice = { provider: m.provider, model: m.model_id };
+      if (x.op === 'reasoning.select') {
+        const active = status().model;
+        if (active?.provider !== m.provider || active.model_id !== m.model_id ||
+            typeof body.reasoning_effort !== 'string' || !body.reasoning_effort) return invalid();
+        choice.reasoningEffort = body.reasoning_effort;
+      }
+      const { selected } = await controller.selectModel({ sessionId, ...choice });
       const observed = get('agents')?.get(sessionId)?.model?.current();
-      if (selected.provider !== m.provider || selected.model !== m.model_id ||
-          observed?.provider !== m.provider || observed.model !== m.model_id) throw new Rejection('outcome_unknown');
+      const matches = (value?: ModelChoice) => value?.provider === choice.provider && value.model === choice.model &&
+        (choice.reasoningEffort === undefined || value.reasoningEffort === choice.reasoningEffort);
+      if (!matches(selected) || !matches(observed)) throw new Rejection('outcome_unknown');
       return { receipt: { ...receipt, scope_effect: body.scope }, session: { model: m, state: 'idle' } };
     }
     if (!agent) return unsupported();

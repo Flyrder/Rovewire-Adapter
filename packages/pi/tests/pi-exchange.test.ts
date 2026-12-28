@@ -2,6 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LiveWindow, projectPi } from '../src/pi-exchange.js';
 
+test('only confirmed assistant ends count as a terminal turn',()=>{
+  for (const [stopReason,status] of [['stop','completed'],['aborted','interrupted'],['error','failed'],
+    ['toolUse',undefined],['length',undefined],[undefined,undefined]] as const) {
+    const rows = projectPi('scope',{id:'a',type:'message',message:{
+      role:'assistant',content:'answer',...(stopReason && {stopReason})}},false);
+    const terminal = rows.filter(item=>item.kind==='turn.changed');
+    assert.equal(terminal.length,status ? 1 : 0);
+    if(status)assert.equal((terminal[0]!.payload as {status:string}).status,status);
+  }
+});
+
 function source(allow = false) {
   const win = new LiveWindow();
   const start = win.baseline();

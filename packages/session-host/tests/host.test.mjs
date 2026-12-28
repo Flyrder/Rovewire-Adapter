@@ -510,7 +510,9 @@ test('a late reader joins a running tool, sees live deltas and finds the same fi
   assert.deepEqual(live.blocks.map(b => b.kind), ['reasoning', 'tool_execution']);
   const running = live.blocks[1];
   assert.equal(running.tool.status, 'running');
-  assert.equal(running.tool.arguments, 'src/notes.txt');
+  assert.equal(running.tool.arguments_state, 'restricted');
+  assert.equal(running.tool.arguments, undefined);
+  assert.equal((await s.call('live.baseline')).blocks[1].tool.arguments, 'src/notes.txt');
   assert.deepEqual((await observer.state()).plan.items, items);
   assert.equal((await observer.state()).controls.can_cancel, false);
   const cursor = { epoch: live.epoch, after: live.after };
@@ -523,7 +525,8 @@ test('a late reader joins a running tool, sees live deltas and finds the same fi
   assert.equal(finalTool.block_id, running.block_id);
   assert.equal(finalTool.tool.call_id, running.tool.call_id);
   assert.equal(finalTool.tool.status, 'completed');
-  assert.equal(finalTool.tool.output, 'edited');
+  assert.equal(finalTool.availability, 'restricted');
+  assert.equal(finalTool.tool.output, undefined);
 
   const diff = { type: 'diff', path: 'src/notes.txt' };
   turn.emit({ ...diff, oldText: 'old\n', newText: 'intermediate\n' });
@@ -541,7 +544,9 @@ test('a late reader joins a running tool, sees live deltas and finds the same fi
   const blocks = records.find(e => e.payload.role === 'assistant').payload.blocks;
   assert.deepEqual(blocks.map(b => b.block_id), [live.blocks[0].block_id, running.block_id, more.frames[0].entity_id]);
   assert.deepEqual(blocks.map(b => b.text ?? b.tool.output), ['Inspect', 'edited', 'done ✓']);
-  assert.deepEqual(blocks[1].tool, finalTool.tool);
+  assert.equal(blocks[1].tool.arguments, 'src/notes.txt');
+  const viewed = (await observer.history()).records.find(e => e.payload.role === 'assistant');
+  assert.deepEqual(viewed.payload.blocks[1].tool, finalTool.tool);
   assert.equal(records.find(e => e.kind === 'usage.updated').payload.model_context_window, '1024');
   assert.equal((await observer.call('live.baseline')).active, false);
   assert.deepEqual(await observer.call('live.pull', cursor), { rebaseline_required: true, reason: 'turn_ended' });
@@ -2652,7 +2657,12 @@ for (const [agent, oversized] of [['hermes',false],['hermes',true],['kimi-code',
     external.history = [...expected,...more];
     await r.host.inventory();
     const reopened = await r.bind(item,'read');
-    assert.deepEqual((await reopened.history()).records.slice(0,before.records.length),before.records);
+    const expectedRecords = structuredClone(before.records);
+    const entry = expectedRecords.findLast(row => row.payload.role === 'assistant').payload.blocks.find(b => b.tool);
+    assert.equal(entry.tool.output, 'ok');
+    delete entry.tool.output;
+    entry.availability = entry.tool.arguments_state = 'restricted';
+    assert.deepEqual((await reopened.history()).records.slice(0,before.records.length),expectedRecords);
     const appended = await reopened.history(before.checkpoint);
     assert.deepEqual(appended.records.map(e => e.payload.blocks[0].text), more.map(m => m.text));
     assert.equal(r.native.prompts.length,1);

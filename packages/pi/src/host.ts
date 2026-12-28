@@ -15,7 +15,7 @@ function allowedModels(profile: PiAgentProfile, models: readonly PiModelChoice[]
 import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, commandPage, exchange, isWrite, page, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
+import { alias, commandPage, exchange, isWrite, page, toolDetailsAllowed, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
 import { projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
@@ -1150,9 +1150,10 @@ export class PiHostService {
           bytes -= value.bytes;
         }
       }
+      const details = toolDetailsAllowed(x, binding.write_peer === peer &&
+        this.canContinue(peer, this.workspaceById(binding.workspace_id)));
       return page(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false,
-          x.body.tool_details === true && binding.write_peer === peer));
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false, details));
     });
   }
 

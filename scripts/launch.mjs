@@ -193,13 +193,14 @@ async function start(c, instanceId, verify) {
       update:g=>{config.workspaces=table(g);},
       stop:()=>server.shutdown()};
   }
-  const { qualify,checkLogin } = await import('./dist/installation.js');
+  const { qualify,checkLogin,discoverModels } = await import('./dist/installation.js');
   const { Host } = await import('./dist/host.js');
   const { serve } = await import('./dist/server.js');
   const { driverName,runTurn } = await import('./dist/driver.js');
   if (agent!==driverName) fail('invalid_request');
   const install=qualify({...config,exe:c.installation.entry_path,home,port:c.listen.port,token_file:c.token_file},agent);
   checkLogin(install);
+  install.models=discoverModels(install);
   const {claudeHistory,antigravityHistory}=await import('./dist/native-history.js');
   const host=new Host(install,runTurn);
   await host.discoverHistory();
