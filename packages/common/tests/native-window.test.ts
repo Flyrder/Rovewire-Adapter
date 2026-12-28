@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Journal} from '@rovewire-labs/common/journal';
-import {historyPage as page, respond, record, type LocalExchange, type Row} from '@rovewire-labs/common/session-exchange';
+import {historyPage as page, streamHistoryPage, respond, record, type LocalExchange, type Row} from '@rovewire-labs/common/session-exchange';
 
 const route = {session:'local', view_id:'one', import:true, native_window:4};
 function request(body:Row = {}, checkpoint?:unknown):LocalExchange {
@@ -77,4 +77,57 @@ test('an aborted observation never returns a partial page or poisons the next re
   },{signal:controller.signal}),{name:'AbortError'});
   const result=await page(request(),rows,project,()=>1);
   assert.equal((result.checkpoint as Row).head,'1025');
+});
+
+test('streaming pages match indexed cuts across hidden entries, expansions and rewrites',async()=>{
+  const rows=Array.from({length:38},(_,i)=>({id:i,n:i%7===0?3:i%4===0?0:1}));
+  const count=(item:typeof rows[number])=>item.n;
+  const project=(item:typeof rows[number])=>Array.from({length:item.n},
+    (_,i)=>record(item.id+'-'+i,'gap.recorded','gap',{}));
+  async function* batches(){
+    yield [];
+    for(let i=0;i<rows.length;i+=5)yield rows.slice(i,i+5);
+  }
+  const compare=async(x:LocalExchange)=>{
+    const expected=await page(x,rows,project,count);
+    const actual=await streamHistoryPage(x,batches(),project,count);
+    assert.deepEqual(actual,expected);
+    return actual.checkpoint;
+  };
+  const initial=await compare(request({limit:1}));
+  rows.push({id:38,n:2});
+  for(const op of ['history.page','sync.pull','sync.snapshot']){
+    for(const limit of [1,2,8,256]){
+      await compare({...request({limit},initial),op});
+      await compare({...request({limit,before:'9',through:'13',after:'2'},initial),op});
+      await compare({...request({limit,page:'one.13.12'},initial),op});
+      await compare({...request({limit,through:'2',after:'2'},initial),op});
+    }
+  }
+  rows[12]!.id=99; // a hidden native record inside the pinned prefix
+  const retry=()=>streamHistoryPage(request({},initial),batches(),project,count);
+  await assert.rejects(retry,/stale_cursor/);
+  rows.length=3;
+  await assert.rejects(retry,/stale_cursor/);
+  rows.length=0;
+  const empty=await compare(request());
+  rows.push({id:1,n:1});
+  await compare(request({},empty));
+});
+
+test('streaming keeps the nearest byte-limited edge and never projects the remaining source',async()=>{
+  const raw=Array.from({length:810},(_,i)=>i);
+  async function* batches(){yield raw.slice(0,401);yield raw.slice(401)}
+  for(const op of ['history.page','sync.pull']){
+    let calls=0;
+    const project=(n:number)=>{
+      calls++;
+      return [record(String(n),'message.committed','g',{
+        message_id:'g',role:'assistant',content:[{id:'b',type:'text',text:'x'.repeat(400000)}]})];
+    };
+    const result=await streamHistoryPage({...request({limit:20}),op},batches(),project,()=>1);
+    assert.equal(calls,3);
+    assert.equal(result.has_more,true);
+    assert.deepEqual(result.records.map(v=>v.key),op==='history.page'?['808','809']:['0','1']);
+  }
 });

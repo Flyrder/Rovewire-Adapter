@@ -122,25 +122,7 @@ export function nativeWindow(route: Row, op: string, body: Row, extent: number,
     const old = at === extent ? current : boundary(at);
     if (source(old) !== prior.source || String(old.head) !== prior.head) throw new Rejection('stale_cursor');
   }
-  const reverse = op === 'history.page';
-  const limit = body.limit ?? (reverse ? 50 : 64);
-  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256)
-    throw new Rejection('invalid_request');
-  let cut = Number(body.through ?? current.head);
-  let after = Number(body.after ?? 0);
-  if (body.page != null) {
-    const parts = String(body.page).split('.');
-    if (parts.length !== 3 || parts[0] !== route.view_id || !parts[1] || !parts[2])
-      throw new Rejection('invalid_request');
-    cut = Number(parts[1]);
-    after = Number(parts[2]);
-  }
-  // A malformed request must not invalidate the underlying host view.
-  const until = body.before == null ? cut : Number(body.before) - 1;
-  if (![cut, after, until].every(Number.isSafeInteger) || after < 0 || after > until ||
-      until > cut || cut > current.head) throw new Rejection('invalid_request');
-  const start = reverse ? Math.max(after, until - limit) : after;
-  const end = reverse ? until : Math.min(until, after + limit);
+  const {reverse, limit, until, after, start, end} = windowRange(route, op, body, current.head);
   const records: Row[] = [];
   // The workbench retries an oversized message alone with a larger budget.
   const budget = limit === 1 && typeof body.max_bytes === 'number'
@@ -160,6 +142,102 @@ export function nativeWindow(route: Row, op: string, body: Row, extent: number,
   const first = reverse ? end - records.length + 1 : start + 1;
   return { records, checkpoint: { window_revision: 4, first: String(first), head: String(current.head),
     extent: String(extent), source: source(current) }, has_more: records.length < until - after };
+}
+
+function windowRange(route: Row, op: string, body: Row, head: number) {
+  const reverse = op === 'history.page';
+  const limit = body.limit ?? (reverse ? 50 : 64);
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256)
+    throw new Rejection('invalid_request');
+  let cut = Number(body.through ?? head);
+  let after = Number(body.after ?? 0);
+  if (body.page != null) {
+    const parts = String(body.page).split('.');
+    if (parts.length !== 3 || parts[0] !== route.view_id || !parts[1] || !parts[2])
+      throw new Rejection('invalid_request');
+    cut = Number(parts[1]);
+    after = Number(parts[2]);
+  }
+  // A malformed request must not invalidate the underlying host view.
+  const until = body.before == null ? cut : Number(body.before) - 1;
+  if (![cut, after, until].every(Number.isSafeInteger) || after < 0 || after > until ||
+      until > cut || cut > head) throw new Rejection('invalid_request');
+  const start = reverse ? Math.max(after, until - limit) : after;
+  const end = reverse ? until : Math.min(until, after + limit);
+  return {reverse, limit, until, after, start, end};
+}
+
+type Span<T> = {offset:number; size:number; item:T};
+function* projectSpans<T>(spans: Span<T>[], project:(item:T)=>Row[],
+    start:number, stop:number, backwards:boolean) {
+  if (start === stop) return;
+  let cursor = backwards ? stop : start;
+  for (const span of backwards ? spans.reverse() : spans) {
+    const lo = Math.max(start, span.offset), hi = Math.min(stop, span.offset + span.size);
+    if ((backwards ? hi : lo) !== cursor) throw new Rejection('backpressure');
+    const rows = project(span.item);
+    if (rows.length !== span.size) throw new Rejection('adaptation_incomplete');
+    const slice = rows.slice(lo - span.offset, hi - span.offset);
+    if (backwards) slice.reverse();
+    for (const item of slice) yield durable(item);
+    cursor = backwards ? lo : hi;
+  }
+  if (cursor !== (backwards ? start : stop)) throw new Rejection('backpressure');
+}
+
+// A mutable source without a stable revision still needs a full prefix
+// check. Discard RPC pages as they arrive, retaining only the requested
+// native span. Use the same checkpoint and row budget as historyPage.
+export async function streamHistoryPage<T>(x: LocalExchange, batches: AsyncIterable<readonly T[]>,
+    project: (item:T)=>Row[], count: (item:T)=>number, signal?:AbortSignal) {
+  const route = x.route;
+  if (route?.import !== true || route.native_window !== 4) throw new Rejection('invalid_request');
+  const prior = row(route.checkpoint) ? Number(route.checkpoint.extent) : -1;
+  const {reverse, after, end, limit} = windowRange(route, x.op, x.body, Number.MAX_SAFE_INTEGER);
+  const hash = createHash('sha256');
+  const spans: (Span<T> & {bytes:number})[] = [];
+  let first: T | undefined, last: T | undefined, prefix: Boundary | undefined;
+  let head = 0, extent = 0, bytes = 0;
+  const edge = () => ({head, source:alias(hash.copy().digest('hex'), extent,
+    extent ? first : null, extent ? last : null)});
+  let deadline = performance.now() + 8;
+  signal?.throwIfAborted();
+  for await (const batch of batches) {
+    signal?.throwIfAborted();
+    for (const item of batch) {
+      if (extent === prior) prefix = edge();
+      if (!extent) first = item;
+      last = item;
+      extent++;
+      const offset = head;
+      const size = count(item);
+      const encoded = JSON.stringify([size, item]);
+      hash.update(encoded);
+      head += size;
+      if (size && head > after && offset < end) {
+        const length = Buffer.byteLength(encoded);
+        spans.push({offset, size, item, bytes:length});
+        bytes += length;
+        // Before the head is known, a reverse request follows the tail.
+        const start = reverse ? Math.max(after, Math.min(end, head) - limit) : after;
+        while (spans.length && spans[0]!.offset + spans[0]!.size <= start) bytes -= spans.shift()!.bytes;
+        // Preserve the nearest edge under pressure. If the byte budget
+        // needs a discarded entry, fail the page instead of splicing a gap.
+        while (bytes > 24 * 1024 * 1024) bytes -= (reverse ? spans.shift()! : spans.pop()!).bytes;
+      }
+    }
+    if (performance.now() >= deadline) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      signal?.throwIfAborted();
+      deadline = performance.now() + 8;
+    }
+  }
+  signal?.throwIfAborted();
+  return nativeWindow(route, x.op, x.body, extent, at => {
+    if (at === extent) return edge();
+    if (!prefix) throw new Rejection('stale_cursor');
+    return prefix;
+  }, (start, stop, backwards) => projectSpans(spans, project, start, stop, backwards));
 }
 
 const stride = 256;
@@ -245,21 +323,14 @@ export async function historyPage<T>(x: LocalExchange, entries: readonly T[], pr
       if (index.offsets[mid]! <= start) lo = mid;
       else hi = mid;
     }
-    const spans: {index:number; offset:number; size:number}[] = [];
+    const spans: Span<T>[] = [];
     let offset = index.offsets[lo]!;
     for (let i = lo * stride; i < entries.length && offset < end; i++) {
       const size = count(entries[i]!);
-      if (size && offset + size > start) spans.push({index:i, offset, size});
+      if (size && offset + size > start) spans.push({item:entries[i]!, offset, size});
       offset += size;
     }
-    if (reverse) spans.reverse();
-    for (const span of spans) {
-      const rows = project(entries[span.index]!);
-      if (rows.length !== span.size) throw new Rejection('adaptation_incomplete');
-      const slice = rows.slice(Math.max(0, start - span.offset), end - span.offset);
-      if (reverse) slice.reverse();
-      for (const item of slice) yield durable(item);
-    }
+    yield* projectSpans(spans, project, start, end, reverse);
   }
   return nativeWindow(x.route!, x.op, x.body, entries.length, boundary, read);
 }
