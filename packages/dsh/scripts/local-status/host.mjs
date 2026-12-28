@@ -29,12 +29,17 @@ export async function apply(ctx) {
 export async function mountWorkspaces(registry, paths, importAll) {
   const entries = new Map();
   for (const path of paths) {
-    const current = registry.list().find(item => item.path === path);
+    const current = registry.list().find(item => adapter.workspaceDirectory(registry, item) === path);
     const entry = current ?? await registry.create(path, path === paths[0] ? 'Rovewire' : path.split('/').pop());
-    entries.set(entry.id, {id:entry.id,path});
+    const directory = adapter.workspaceDirectory(registry, entry);
+    if (!directory) throw new Error('A workspace must have a single directory');
+    entries.set(entry.id, {id:entry.id, path:directory});
   }
   if (importAll) {
-    for (const {id,path} of registry.list()) entries.set(id,{id,path});
+    for (const workspace of registry.list()) {
+      const path = adapter.workspaceDirectory(registry, workspace);
+      if (path) entries.set(workspace.id, {id:workspace.id, path});
+    }
   }
   return entries;
 }

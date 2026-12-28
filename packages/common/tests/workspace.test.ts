@@ -1,9 +1,9 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { privateTempDirectory, localHistoryTarget, localPath, pathStamp, sameShare, selectedPath } from '@rovewire-labs/common/workspace';
 
 test('network histories require an existing exact project before any filesystem lookup', () => {
@@ -72,21 +72,69 @@ test('WSL project edits may change reported creation time but may not change dir
   }
 });
 
-test('a long installation root can still launch an isolated qualification and remove it', t => {
-  const root = mkdtempSync(join(tmpdir(), 'rw-qualification-'));
-  t.after(() => rmSync(root, {recursive:true, force:true}));
-  const state = join(root, '用户资料', 'profile-'.repeat(18), 'hosts', 'a'.repeat(96));
-  assert.ok(state.length > 260);
-  const prefix = join(state,'qualification-');
-  assert.throws(() => privateTempDirectory(prefix));
-  mkdirSync(state, {recursive:true});
+function privateProfile(t:TestContext) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'rw-qualification-')));
+  const previous = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = previous;
+    rmSync(root, {recursive:true, force:true});
+  });
+  return join(root,'Rovewire');
+}
+
+function probe(prefix:string, expectedParent:string) {
+  const before = readdirSync(expectedParent).sort();
   const scratch = privateTempDirectory(prefix);
   try {
+    assert.equal(dirname(scratch),expectedParent);
+    assert.deepEqual(readdirSync(expectedParent).sort(),[...before,basename(scratch)].sort());
     execFileSync(process.execPath, ['-e', "require('node:fs').writeFileSync('probe', 'ok', {flag:'wx'})"], {
       cwd:scratch, env:{SystemRoot:process.env.SystemRoot}, timeout:10000, windowsHide:true,
     });
     assert.equal(existsSync(join(scratch,'probe')),true);
-    assert.equal(readdirSync(state).length,1);
   } finally { rmSync(scratch,{recursive:true}); }
+  assert.deepEqual(readdirSync(expectedParent).sort(),before);
+}
+
+test('a long installation root can still launch an isolated qualification and remove it', t => {
+  const root = privateProfile(t);
+  const state = join(root, '用户资料', 'profile-'.repeat(18), 'hosts', 'a'.repeat(96));
+  assert.ok(state.length > 260);
+  const prefix = join(state,'qualification-');
+  mkdirSync(dirname(state),{recursive:true});
+  assert.throws(() => privateTempDirectory(prefix), {code:'ENOENT'});
+  mkdirSync(state);
+  probe(prefix,process.platform === 'win32' ? root : state);
   assert.deepEqual(readdirSync(state),[]);
+});
+
+test('ordinary and maximum-length process paths stay inside the installation', t => {
+  const state = join(privateProfile(t),'hosts','short');
+  mkdirSync(state,{recursive:true});
+  probe(join(state,'inventory-'),state);
+  const prefix = join(state,'qualification-');
+  probe(prefix.padEnd(252,'x'),state);
+});
+
+if (process.platform === 'win32') test('long probes reject unverified, shared or redirected parents', t => {
+  const root = privateProfile(t);
+  const outside = root + '-other';
+  const deep = join('profile-'.repeat(18),'hosts','a'.repeat(96));
+  mkdirSync(join(outside,deep),{recursive:true});
+  mkdirSync(root);
+  const reject = (parent:string) => assert.throws(
+    () => privateTempDirectory(join(parent,deep,'qualification-')), /invalid_request/);
+  reject(outside);
+  reject('\\\\unavailable.invalid\\share');
+  const link = join(root,'redirect');
+  symlinkSync(outside,link,'junction');
+  try { reject(link); } finally { unlinkSync(link); }
+  assert.deepEqual(readdirSync(root),[]);
+  assert.deepEqual(readdirSync(join(outside,deep)),[]);
+  delete process.env.LOCALAPPDATA;
+  reject(root);
+  process.env.LOCALAPPDATA = '\\\\unavailable.invalid\\share';
+  reject(join(process.env.LOCALAPPDATA,'Rovewire'));
 });

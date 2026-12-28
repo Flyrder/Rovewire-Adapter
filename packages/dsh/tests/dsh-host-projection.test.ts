@@ -444,6 +444,111 @@ test('unknown granted folder is listed virtually and registered once on first au
   equal(creates,1);
 });
 
+test('DSH 0.4 resolves a live workspace environment without extending the directory grant', async t => {
+  const events: FixtureEvent[] = [];
+  const host = await startHost(events, [], undefined, true);
+  t.after(host.close);
+  const grant = host.grants[0]!;
+  grant.write.push('b'.repeat(64));
+  grant.create.push('b'.repeat(64));
+  const path = grant.path;
+  const workspace = { id: 'native', defaultEnvironmentId: 'env', sessionIds: ['test'] };
+  let resources = [{ kind: 'dir', path }];
+  let registered = false;
+  let sessionCreates = 0;
+  let cwd = path;
+  Object.assign(host.ctx, {
+    workspaceRegistry: {
+      environments: { get: (id: string) => id === 'env' ? { id, resources } : undefined },
+      list: () => registered ? [workspace] : [],
+      get: (id: string) => registered && id === 'native' ? workspace : undefined,
+      async create(directory: string) {
+        equal(directory, path);
+        registered = true;
+        return workspace;
+      },
+    },
+    sessionQuery: { observeSession: async () => ({ header: { cwd }, events, [Symbol.dispose]() {} }) },
+    sessionController: {
+      list: async () => ({ items: [{ sessionId: 'test', cwd, updatedAt: 0 }] }),
+      create: async (input: { workspaceId: string; sessionId: string }) => {
+        equal(input.workspaceId, workspace.id);
+        sessionCreates++;
+        return input;
+      },
+    },
+  });
+  const target = { host_ref: 'dsh:test' };
+  const exchange = async (op: string, fields: object) => JSON.stringify(await host.read(undefined, {
+    op: 'host_exchange', exchange: { method: 'host_exchange', revision: 3, op, request_id: randomUUID(), ...fields }
+  }));
+  const create = () => exchange('session.create', {
+    target: { ...target, workspace_id: 'w' }, body: { profile: {} },
+    if_match: { profile_epoch: capabilities({ hostRef: target.host_ref, port: 0, tokenFile: '' }).profile_epoch }
+  });
+  const catalog = () => exchange('catalog.list', { target, body: {} });
+  const history = () => exchange('history.page', {
+    target: { session_id: 'test', binding_id: 'bound' }, body: {},
+    route: { session: 'test', workspace_id: 'w', import: true }
+  });
+
+  match(await create(), /binding_id/);
+  match(await catalog(), /native_handle/);
+  match(await history(), /"result"/);
+  // The native registry may reuse a workspace by its first directory.
+  resources.push({ kind: 'dir', path: join(path, 'other') });
+  match(await create(), /grant_denied/);
+  equal(sessionCreates, 1);
+  doesNotMatch(await catalog(), /native_handle/);
+  match(await history(), /grant_denied/);
+  resources = [{ kind: 'dir', path }];
+  cwd = join(path, 'other');
+  doesNotMatch(await catalog(), /native_handle/);
+  match(await history(), /grant_denied/);
+  cwd = path;
+  events.push({ seq: 0, type: 'environment/change', data: { id: 'other' } });
+  match(await history(), /grant_denied/);
+  events.push({ seq: 1, type: 'environment/change', data: { id: 'env' } });
+  match(await history(), /"result"/);
+  workspace.defaultEnvironmentId = 'removed';
+  match(await history(), /grant_denied/);
+  host.grants.length = 0;
+  match(await create(), /grant_denied/);
+  equal(sessionCreates, 1);
+});
+
+test('catalog results cannot survive a revoked grant or an expanded environment', async t => {
+  const host = await startHost([], [], undefined, true);
+  t.after(host.close);
+  const path = host.grants[0]!.path;
+  const workspace = { id: 'native', defaultEnvironmentId: 'env', sessionIds: ['test'] };
+  const resources = [{ kind: 'dir', path }];
+  let change = () => { resources.push({ kind: 'dir', path: join(path, 'other') }); };
+  Object.assign(host.ctx, {
+    workspaceRegistry: {
+      environments: { get: () => ({ id: 'env', resources }) },
+      list: () => [workspace],
+      get: () => workspace,
+    },
+    sessionController: {
+      async list() {
+        change();
+        return { items: [{ sessionId: 'test', cwd: path, updatedAt: 0 }] };
+      },
+    },
+  });
+  const catalog = async () => JSON.stringify(await host.read(undefined, {
+    op: 'host_exchange', exchange: {
+      method: 'host_exchange', revision: 3, op: 'catalog.list', request_id: randomUUID(),
+      target: { host_ref: 'dsh:test' }, body: {}
+    }
+  }));
+  match(await catalog(), /grant_denied/);
+  resources.pop();
+  change = () => { host.grants.length = 0; };
+  match(await catalog(), /grant_denied/);
+});
+
 test('DSH permission replies use the committed sandbox and R3 approval policy across consecutive selections', async t => {
   const host = await startHost([]);
   t.after(host.close);
