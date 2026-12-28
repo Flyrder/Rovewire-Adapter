@@ -12,6 +12,52 @@ function turnStart(events: readonly NativeEvent[], end: NativeEvent, turn: unkno
   }
 }
 
+// The session reader exposes an append-only log. Positions depend on the
+// native sequence, event identity and projection width, not tool output size.
+export function dshIdentity({seq, type, time, data}: NativeEvent) {
+  if (!row(data)) return [seq, type, time];
+  const message = row(data.message) ? data.message : data;
+  return [seq, type, time, message.id, message.toolCallId, data.turn, data.step,
+    data.callId, data.subCallId, data.commandId, data.jobId, data.compactionId];
+}
+
+// Count visible rows without constructing any text, tools, IDs or usage blocks.
+// The common reader checks this against the projector at every requested span.
+export function countDsh(event: NativeEvent): number {
+  const {type, data} = event;
+  if (!row(data)) return 0;
+  switch (type) {
+    case 'user/message': case 'assistant/message': {
+      const user = type === 'user/message';
+      const m = user ? data : data.message;
+      if (!row(m) || !row(m.source) || m.source.kind !== (user ? 'user' : 'model') ||
+          m.role !== (user ? 'user' : 'assistant') || typeof m.id !== 'string' || !Array.isArray(m.content)) return 0;
+      let n = 1 + Number(!user && row(m.usage ?? data.usage));
+      for (const part of m.content) {
+        if (row(part) && (part.type === 'text' && typeof part.text === 'string' ||
+            !user && (part.type === 'reasoning' || part.type === 'tool-call' && typeof part.id === 'string'))) continue;
+        n++;
+      }
+      return n;
+    }
+    case 'tool/call': return Number(typeof data.callId === 'string' && typeof data.name === 'string');
+    case 'tool/result': return Number(row(data.message) && typeof data.message.toolCallId === 'string');
+    case 'tool/ptc-dispatch-start': case 'tool/ptc-dispatch':
+      return Number(typeof data.subCallId === 'string' && typeof data.rootCallId === 'string' &&
+        typeof data.parentCallId === 'string');
+    case 'plan/mode': return Number(typeof data.active === 'boolean');
+    case 'team/mode': return Number(typeof data.enabled === 'boolean');
+    case 'compaction/start': case 'compaction/summary': case 'compaction/end': case 'compaction/prune':
+      return 1 + Number(row(data.usage));
+    case 'turn/start': case 'turn/end': case 'step/start': case 'step/end':
+    case 'workspace/changes': case 'session/title': case 'model/selection': case 'request/context':
+    case 'agent-preset/selected': case 'llm/retry': case 'llm/retry-started':
+    case 'command/run': case 'command/done': case 'job/registered': case 'job/settled':
+    case 'approval/asked': case 'approval/decided': return 1;
+    default: return 0;
+  }
+}
+
 export function projectDsh(scope: string, event: NativeEvent, details = false, events: readonly NativeEvent[] = []): Row[] {
   const { type, data, time } = event;
   if (!row(data)) return [];

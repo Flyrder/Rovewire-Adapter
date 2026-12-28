@@ -418,7 +418,7 @@ export class Host{
     const items=fresh?[]:await history(reader,id);
     checkDeadline(signal);
     if(items.length)this.journal.put({saved:true},'persisted',id);
-    if(x.route?.import)return toolView(importPage(x,items),writable&&space.write.includes(peer));
+    if(x.route?.import)return toolView(await importPage(x,items,signal),writable&&space.write.includes(peer));
     const current=head(items);
     const shared=this.install.sharedEndpoint&&!w?.active&&t.status?.type==='active'
       ?await nativeTurn(reader,id):undefined;

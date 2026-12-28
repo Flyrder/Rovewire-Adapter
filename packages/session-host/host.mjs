@@ -867,7 +867,7 @@ export class Host {
     }
     available();
     if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))
-      return toolView(this.#journal.history(s, x.route), writable);
+      return toolView(this.#journal.history(s, x.route, op, body), writable);
     const run = this.#active.get(s.id);
     if (op === 'live.baseline') return run
       ? toolView(run.window.baseline(run.interactions.summary, writable && run.peer === peer ? run.interactions.ids : []), writable)

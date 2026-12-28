@@ -122,6 +122,25 @@ function rig(t, agent = 'opencode', version = '1.0.0') {
   };
 }
 
+for (const agent of ['cline','copilot','cursor','hermes','kilo','kimi-code','minimax-code','opencode','qoder','zcode']) {
+  test(agent + ' serves the latest records directly and resumes the same snapshot', async t => {
+    const r = rig(t, agent);
+    const session = await r.create();
+    const {turn} = await session.begin('read the last step');
+    turn.finish();
+    const {records} = await session.settled();
+    const route = {import:true, native_window:4};
+    const last = await session.call('history.page', {limit:1}, {route});
+    assert.equal(last.checkpoint.head, String(records.length));
+    assert.deepEqual(last.records, records.slice(-1));
+    const older = await session.call('history.page', {
+      view_id:session.view_id, before:last.checkpoint.first, through:last.checkpoint.head, limit:2,
+    }, {route:{...route,checkpoint:last.checkpoint}});
+    assert.deepEqual(older.records, records.slice(-3,-1));
+    assert.equal(r.native.prompts.length,1);
+  });
+}
+
 test('cold open receives the original transport deadline outside the request digest', async t => {
   const r = rig(t);
   const request_id = randomUUID();

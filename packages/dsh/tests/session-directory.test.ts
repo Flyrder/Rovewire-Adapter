@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {directory} from '../src/dsh-directory.js';
-import {page, type LocalExchange} from '@rovewire-labs/common/session-exchange';
+import {historyPage, page, type LocalExchange} from '@rovewire-labs/common/session-exchange';
 import {observedTurn} from '../src/dsh-controls.js';
-import {projectDsh} from '../src/dsh-exchange.js';
+import {countDsh,dshIdentity,projectDsh} from '../src/dsh-exchange.js';
 
-test('DSH control identity and history distinguish confirmed cancellation from completion',()=>{
+test('DSH control identity and history distinguish confirmed cancellation from completion',async()=>{
   const start={seq:0,type:'turn/start',data:{turn:7}};
   const id=observedTurn('binding',[start])!.id;
   for (const [kind,expected] of [['aborted','interrupted'],['completed','completed'],['error','failed'],['other','unknown']]) {
@@ -13,6 +13,9 @@ test('DSH control identity and history distinguish confirmed cancellation from c
     const x:LocalExchange={method:'host_exchange',revision:3,op:'history.page',request_id:'page',body:{},
       target:{session_id:'demo',workspace_id:'workspace',binding_id:'binding'},route:{import:true}};
     const {records}=page(x,events,e=>projectDsh('binding',e,true,events));
+    const tail=await historyPage({...x,route:{import:true,native_window:4,view_id:'v'},body:{limit:1}},
+      events,e=>projectDsh('binding',e,true,events),countDsh,{identity:dshIdentity});
+    assert.deepEqual(tail.records,(records as unknown[]).slice(-1));
     assert.deepEqual((records as {payload:unknown}[]).map(v=>v.payload),[
       {turn_id:id,status:'running'},{turn_id:id,status:expected}]);
   }

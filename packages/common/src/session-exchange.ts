@@ -104,6 +104,166 @@ export async function respond(x:LocalExchange,run:()=>object|Promise<object>){
   }
 }
 
+// Connector-private, never a peer cursor. An index addresses projected
+// records, not native entries: entries may be hidden or expand to many rows.
+interface Boundary { head: number; source: string }
+type ReadRows = (start: number, end: number, reverse: boolean) => Iterable<Row>;
+export function nativeWindow(route: Row, op: string, body: Row, extent: number,
+    boundary: (at: number) => Boundary, read: ReadRows) {
+  const prior = route.checkpoint;
+  if (route.import !== true || route.native_window !== 4 || typeof route.view_id !== 'string' ||
+      !['history.page', 'sync.pull', 'sync.snapshot'].includes(op)) throw new Rejection('invalid_request');
+  const current = boundary(extent);
+  const source = (edge: Boundary) => alias(route.view_id, route.session, edge.source);
+  if (prior != null) {
+    if (!row(prior) || prior.window_revision !== 4) throw new Rejection('stale_cursor');
+    const at = Number(prior.extent);
+    if (!Number.isSafeInteger(at) || at < 0 || at > extent) throw new Rejection('stale_cursor');
+    const old = at === extent ? current : boundary(at);
+    if (source(old) !== prior.source || String(old.head) !== prior.head) throw new Rejection('stale_cursor');
+  }
+  const reverse = op === 'history.page';
+  const limit = body.limit ?? (reverse ? 50 : 64);
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 256)
+    throw new Rejection('invalid_request');
+  let cut = Number(body.through ?? current.head);
+  let after = Number(body.after ?? 0);
+  if (body.page != null) {
+    const parts = String(body.page).split('.');
+    if (parts.length !== 3 || parts[0] !== route.view_id || !parts[1] || !parts[2])
+      throw new Rejection('invalid_request');
+    cut = Number(parts[1]);
+    after = Number(parts[2]);
+  }
+  // A malformed request must not invalidate the underlying host view.
+  const until = body.before == null ? cut : Number(body.before) - 1;
+  if (![cut, after, until].every(Number.isSafeInteger) || after < 0 || after > until ||
+      until > cut || cut > current.head) throw new Rejection('invalid_request');
+  const start = reverse ? Math.max(after, until - limit) : after;
+  const end = reverse ? until : Math.min(until, after + limit);
+  const records: Row[] = [];
+  // The workbench retries an oversized message alone with a larger budget.
+  const budget = limit === 1 && typeof body.max_bytes === 'number'
+    ? Math.min(7 * 1024 * 1024, Math.max(1024 * 1024, body.max_bytes)) : 1024 * 1024;
+  let bytes = 0;
+  for (const record of read(start, end, reverse)) {
+    bytes += Buffer.byteLength(JSON.stringify(record)) + 1;
+    if (bytes > budget) {
+      if (!records.length) throw new Rejection('payload_too_large');
+      break;
+    }
+    records.push(record);
+  }
+  if (records.length > end - start || (records.length < end - start && bytes <= budget))
+    throw new Rejection('adaptation_incomplete');
+  if (reverse) records.reverse();
+  const first = reverse ? end - records.length + 1 : start + 1;
+  return { records, checkpoint: { window_revision: 4, first: String(first), head: String(current.head),
+    extent: String(extent), source: source(current) }, has_more: records.length < until - after };
+}
+
+const stride = 256;
+interface Index extends Boundary { offsets: number[]; count: unknown; identity: unknown }
+const snapshots = new WeakMap<object, Index>();
+type Identity<T> = (item:T) => unknown;
+
+// Reuse only immutable observations, never journal bodies or projected rows.
+// Sources with mutable entries require a full prefix check. An append-only
+// log can supply its immutable event identity instead of re-encoding bodies.
+async function historyIndex<T>(entries: readonly T[], count: (item:T) => number,
+    identity: Identity<T> | undefined, prior: unknown, signal?: AbortSignal) {
+  const previous = row(prior) ? Number(prior.extent) : -1;
+  const frozen = Object.isFrozen(entries);
+  const cached = frozen ? snapshots.get(entries) : undefined;
+  let prefix: Boundary | undefined;
+  if (cached?.count === count && cached.identity === identity &&
+      (previous === entries.length || previous < 0)) {
+    return {index:cached, prefix};
+  }
+  const offsets: number[] = [];
+  const hash = createHash('sha256');
+  let head = 0;
+  const edge = (at:number) => ({
+    head, source:alias(hash.copy().digest('hex'), at, at ? entries[0] : null, at ? entries[at - 1] : null),
+  });
+  // Flush only complete records. The same prefix hashes identically before
+  // and after an append, including a checkpoint in the middle of a block.
+  const batch: unknown[] = [];
+  function flush() {
+    if (!batch.length) return;
+    hash.update(JSON.stringify(batch).slice(1, -1)).update(',');
+    batch.length = 0;
+  }
+  let deadline = performance.now() + 8;
+  for (let i = 0; i < entries.length; i++) {
+    if (i === previous) {
+      flush();
+      prefix = edge(i);
+    }
+    if (i % stride === 0) {
+      offsets.push(head);
+      flush();
+      if (performance.now() >= deadline) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        signal?.throwIfAborted();
+        deadline = performance.now() + 8;
+      }
+    }
+    const item = entries[i]!;
+    const size = count(item);
+    head += size;
+    if (identity) {
+      batch.push(size, identity(item));
+    } else {
+      hash.update(JSON.stringify([size,item]));
+    }
+  }
+  flush();
+  const index = {...edge(entries.length), offsets, count, identity};
+  if (frozen) snapshots.set(entries, index);
+  return {index, prefix};
+}
+
+export async function historyPage<T>(x: LocalExchange, entries: readonly T[], project:(item:T)=>Row[],
+    count:(item:T)=>number, options: {identity?:Identity<T>; signal?:AbortSignal} = {}): Promise<Row> {
+  const {signal, identity} = options;
+  signal?.throwIfAborted();
+  if (x.route?.import !== true || x.route.native_window !== 4) return page(x, entries, project);
+  const { index, prefix } = await historyIndex(entries, count, identity, x.route.checkpoint, signal);
+  signal?.throwIfAborted();
+  const boundary = (at:number) => {
+    if (at === entries.length) return index;
+    if (!prefix) throw new Rejection('stale_cursor');
+    return prefix;
+  };
+  // Use the rightmost eligible block even across long runs of hidden entries.
+  function *read(start:number, end:number, reverse:boolean) {
+    if (start === end) return;
+    let lo = 0, hi = index.offsets.length;
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (index.offsets[mid]! <= start) lo = mid;
+      else hi = mid;
+    }
+    const spans: {index:number; offset:number; size:number}[] = [];
+    let offset = index.offsets[lo]!;
+    for (let i = lo * stride; i < entries.length && offset < end; i++) {
+      const size = count(entries[i]!);
+      if (size && offset + size > start) spans.push({index:i, offset, size});
+      offset += size;
+    }
+    if (reverse) spans.reverse();
+    for (const span of spans) {
+      const rows = project(entries[span.index]!);
+      if (rows.length !== span.size) throw new Rejection('adaptation_incomplete');
+      const slice = rows.slice(Math.max(0, start - span.offset), end - span.offset);
+      if (reverse) slice.reverse();
+      for (const item of slice) yield durable(item);
+    }
+  }
+  return nativeWindow(x.route!, x.op, x.body, entries.length, boundary, read);
+}
+
 // Private connector checkpoint. The remote cursor belongs to the Core view.
 // Fix a cut for each scan and check both boundaries on resume.
 export function page<T>(x: LocalExchange, entries: readonly T[], project: (item: T) => Row[]): Row {

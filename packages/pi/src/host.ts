@@ -15,8 +15,8 @@ function allowedModels(profile: PiAgentProfile, models: readonly PiModelChoice[]
 import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
-import { alias, commandPage, exchange, isWrite, page, toolDetailsAllowed, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
-import { projectPi } from './pi-exchange.js';
+import { alias, commandPage, exchange, isWrite, historyPage, toolDetailsAllowed, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
+import { countPi, projectPi } from './pi-exchange.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1124,7 +1124,7 @@ export class PiHostService {
           throw new Rejection('stale_cursor');
         });
       });
-      if (!current) return page(x, [], () => []);
+      if (!current) return historyPage(x, [], () => [], countPi);
       let cached = this.historyCache.get(key);
       this.historyCache.delete(key);
       for (let scan = 0; cached?.stamp !== current.key; scan++) {
@@ -1142,6 +1142,7 @@ export class PiHostService {
       }
       if (!cached) throw new Rejection('stale_cursor');
       if (cached.bytes <= 16 * 1024 * 1024) {
+        Object.freeze(cached.entries);
         this.historyCache.set(key, cached);
         let bytes = [...this.historyCache.values()].reduce((n, v) => n + v.bytes, 0);
         for (const [old, value] of this.historyCache) {
@@ -1152,8 +1153,11 @@ export class PiHostService {
       }
       const details = toolDetailsAllowed(x, binding.write_peer === peer &&
         this.canContinue(peer, this.workspaceById(binding.workspace_id)));
-      return page(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false, details));
+      const window = await historyPage(x, cached.entries, entry =>
+        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false, details), countPi);
+      const space = this.workspaceById(binding.workspace_id);
+      if (!this.canRead(peer, space) || (details && !this.canContinue(peer, space))) throw new Rejection('grant_denied');
+      return window;
     });
   }
 

@@ -9,9 +9,13 @@ test('history distinguishes a confirmed interruption, an error and a pending can
     id:String(n),status,itemsView:'full',items:[],error:{message:'upstream timeout'}
   }));
   const items=await history({call:async()=>({data})},'thread');
-  const page=importPage({method:'host_exchange',revision:3,op:'history.page',request_id:'page',
+  const page=await importPage({method:'host_exchange',revision:3,op:'history.page',request_id:'page',
     target:{binding_id:'b',session_id:'s',workspace_id:'w'},route:{import:true,view_id:'v'},body:{}},items);
   const rows=JSON.parse(JSON.stringify(page)).records;
+  const window=await importPage({method:'host_exchange',revision:3,op:'history.page',request_id:'page',
+    target:{binding_id:'b',session_id:'s',workspace_id:'w'},
+    route:{import:true,view_id:'v',native_window:4},body:{limit:2}},items);
+  assert.deepEqual(window.records,rows.slice(-2));
   assert.deepEqual(rows.filter((r:{kind:string})=>r.kind==='turn.changed')
     .map((r:{payload:{status:string}})=>r.payload.status),['interrupted','failed','completed']);
 });

@@ -155,6 +155,9 @@ test('a single admission survives restart and resumes the exact native conversat
   assert.equal(first.receipt.state, 'accepted');
   await setImmediate();
   const events = await session.history();
+  const direct = await session.call('history.page', {limit:2}, {route:{import:true,native_window:4}});
+  assert.equal(direct.checkpoint.window_revision, 4);
+  assert.deepEqual(direct.records, events.records.slice(-2));
   const messages = events.records.filter(e => e.kind === 'message.committed');
   assert.deepEqual(messages.map(m => m.payload.blocks[0].text), ['first', 'result']);
   assert.equal(messages[0].payload.client_message_id, 'client');

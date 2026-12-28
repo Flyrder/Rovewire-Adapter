@@ -12,10 +12,10 @@ import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
 import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, observedTurn, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
-import { projectDsh } from './dsh-exchange.js';
+import { countDsh, dshIdentity, projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import {
-  isWrite, exchange, page, toolDetailsAllowed, commandPage, respond as replyR3, receipt, entry, status, alias,
+  isWrite, exchange, historyPage as readHistoryPage, toolDetailsAllowed, commandPage, respond as replyR3, receipt, entry, status, alias,
   Rejection, type Row, type LocalExchange,
 } from '@rovewire-labs/common/session-exchange';
 import { isRecord } from '@rovewire-labs/common/json';
@@ -554,7 +554,11 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (x.route?.import) {
             const details = toolDetailsAllowed(x, grant?.write.includes(peer) === true &&
               config.grants?.includes(grant) === true && (!grant.valid || grant.valid()));
-            return page(x, observation.events, event => projectDsh(x.target.binding_id, event, details, observation.events));
+            const window = await readHistoryPage(x, observation.events, event =>
+              projectDsh(x.target.binding_id, event, details, observation.events), countDsh, {identity:dshIdentity, signal});
+            check();
+            if (controls.stop.signal.aborted || (grant?.valid && !grant.valid())) throw new Rejection('grant_denied');
+            return window;
           }
           if (x.op === 'live.pull' || x.op === 'live.baseline') {
             const turn = observedTurn(x.target.binding_id, observation.events);
