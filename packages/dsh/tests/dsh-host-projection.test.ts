@@ -61,7 +61,11 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
     workspaceRegistry: { list: () => [new class {
       get id(){return 'ws'} get path(){return dir} get sessionIds(){return ['test']}
     }()], get: () => ({ id: 'ws', path: 'workspace', sessionIds: ['test'] }) },
-    sessionQuery: { observeSession: async () => ({ header: {}, events, [Symbol.dispose]() {} }) },
+    sessionQuery: { observeSession: async (_id: string, options?: {projectionMode:string;signal:AbortSignal}) => {
+      equal(options?.projectionMode,'none');
+      equal(options?.signal instanceof AbortSignal,true);
+      return {header:{}, events, [Symbol.dispose]() {}};
+    } },
     sessionController: {
       list: async()=>({items:[{sessionId:'test',updatedAt:0}]}),
       observeEvent: async function* () { yield { type: 'ready' }; },
@@ -144,6 +148,28 @@ test('the projected DSH cursor stays contiguous across multiple pages and an all
   equal(live.body.cursor, 130);
   equal(live.body.more, false);
   doesNotMatch(JSON.stringify(live), /private-time-context|approval\/request/);
+});
+
+test('R3 history import keeps page cuts and never asks the native host for projections', async t => {
+  const host = await startHost(Array.from({length: 513}, (_, i) => user(i)));
+  t.after(host.close);
+  let checkpoint = '0';
+  const counts = [];
+  const keys = new Set<string>();
+  for (const more of [true, true, false, false]) {
+    const reply = await host.read(undefined, {op:'host_exchange', exchange:{
+      method:'host_exchange',revision:3,request_id:'8cc5afc1-2244-4fe8-b33f-200eb4071da1',
+      op:'history.page',target:{session_id:'test',binding_id:'bound'},
+      route:{workspace_id:'ws',session:'test',mode:'read',import:true,checkpoint},body:{limit:50}
+    }}) as unknown as {body:{result:{records:{key:string}[];checkpoint:string;has_more:boolean}}};
+    const page = reply.body.result;
+    equal(page.has_more,more);
+    counts.push(page.records.length);
+    for (const r of page.records) keys.add(r.key);
+    checkpoint=page.checkpoint;
+  }
+  equal(counts.join(','),'256,256,1,0');
+  equal(keys.size,513);
 });
 
 test('R3 authenticated history isolates private sources and preserves pure media', async t => {

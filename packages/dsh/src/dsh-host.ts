@@ -50,7 +50,7 @@ type Event = { seq: number; time?: number; type: string; data: unknown };
 type Observation = { header: { cwd?: string; origin?: string }; events: Event[]; [Symbol.dispose](): void };
 type Host = Context & {
   workspaceRegistry: { create(path:string):Promise<Workspace>; list(): Workspace[]; get(id: string): Workspace | undefined };
-  sessionQuery: { observeSession(id: string): Promise<Observation> };
+  sessionQuery: { observeSession(id: string, options?: { projectionMode: 'none'; signal: AbortSignal }): Promise<Observation> };
   sessionController: QueueController & {
     list(input: object, signal: AbortSignal): Promise<{ items: SessionSummary[] }>;
     rename?(input: { sessionId: string; title: string }): Promise<{ title: string; seq: number }>;
@@ -404,7 +404,9 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           return {found:true,receipt:r,result:{receipt:r}};
         }
         const sessionId = identifier(x.target.session_id, SESSION_ID);
-        const observation = await host.sessionQuery.observeSession(sessionId);
+        // The exchange projects the event log itself. Rebuilding every native
+        // projection on each 256-record page scales with the whole session.
+        const observation = await host.sessionQuery.observeSession(sessionId, {projectionMode:'none', signal});
         try {
           check();
           if (observation.header.origin === 'subagent') throw new Rejection('grant_denied');
@@ -508,7 +510,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               const id=String(x.body.selection.preset_id);
               await dir.selectPreset(id,current.running);
               // The original observation predates the sandbox and approval events written by set().
-              const fresh=await host.sessionQuery.observeSession(sessionId).catch(() => {
+              const fresh=await host.sessionQuery.observeSession(sessionId, {projectionMode:'none', signal}).catch(() => {
                 throw new Rejection('outcome_unknown');
               });
               try {
@@ -687,11 +689,11 @@ async function read(host: Host, sessionId: string, after: number, signal: AbortS
   const subscription = host.sessionController.observeEvent({ address }, watch)[Symbol.asyncIterator]();
   try {
     await subscription.next();
-    let page = await historyPage(host, sessionId, after);
+    let page = await historyPage(host, sessionId, after, signal);
     if (page.events.length === 0 && after >= 0 && !watch.aborted) {
       try { await subscription.next(); }
       catch (error) { if (!watch.aborted || signal.aborted) throw error; }
-      page = await historyPage(host, sessionId, after);
+      page = await historyPage(host, sessionId, after, signal);
     }
     const state = await host.sessionController.state({ sessionId }, signal);
     return { events: page.events, cursor: page.cursor, more: page.more, running: state.running };
@@ -829,8 +831,8 @@ function pagePresentation(events: Event[], after: number): { events: Event[]; cu
   return { events: page, cursor: page.at(-1)?.seq ?? after, more };
 }
 
-async function historyPage(host: Host, sessionId: string, after: number): Promise<{ events: Event[]; cursor: number; more: boolean }> {
-  const observation = await host.sessionQuery.observeSession(sessionId);
+async function historyPage(host: Host, sessionId: string, after: number, signal: AbortSignal): Promise<{ events: Event[]; cursor: number; more: boolean }> {
+  const observation = await host.sessionQuery.observeSession(sessionId, {projectionMode:'none', signal});
   try {
     if (observation.header.origin === 'subagent') throw new RequestError('not_found', 'Ordinary DSH session not found');
     return pagePresentation(observation.events, after);
