@@ -323,6 +323,37 @@ test('fork_latest stops an expired source scan but completes observation after n
   assert.equal(world.forkCalls.length,1);
 });
 
+test('direct history uses the bound Codex thread and resets a rewritten prefix',async t=>{
+  const world=new FakeService('');
+  world.add('history-thread',{name:'History'});
+  const turns=[turn('t1','completed','one'),turn('t2','completed','two')];
+  world.turns.set('history-thread',turns);
+  const env=setup(world);
+  t.after(()=>{
+    for(const w of world.pool.members.values())w.closed=true;
+    disposeLockProbes();
+    closeJournal(env.host);
+    rmSync(env.dir,{recursive:true,force:true});
+  });
+  const target={host_ref:'codex:test',workspace_id:'ws'};
+  const open=await call(env,{target},'session.bind',{
+    native_handle:alias('codex:test','ws','history-thread'),mode:'read'
+  },{});
+  assert.ok(!open.error);
+  const route={session:open.result.binding_id,workspace_id:'ws',mode:'read',view_id:'v',import:true};
+  const bound={session_id:'s',binding_id:'b'};
+  const all=await call(env,{target:bound,route},'history.page');
+  const direct={...route,native_window:4};
+  const latest=await call(env,{target:bound,route:direct},'history.page',{limit:2});
+  assert.equal(latest.result.checkpoint.window_revision,4);
+  assert.deepEqual(latest.result.records,all.result.records.slice(-2));
+  const resume={target:bound,route:{...direct,checkpoint:latest.result.checkpoint}};
+  world.turns.set('history-thread',[turn('t1','completed','modified'),turns[1]!]);
+  const result=await call(env,resume,'history.page',{limit:2});
+  assert.equal(result.result.resync_required,true);
+  assert.equal(result.result.records,undefined);
+});
+
 test('fork_latest forks through the last completed turn, records lineage and keeps the source intact',async t=>{
   const world=new FakeService('');
   world.add('source-thread',{name:'Origin thread',preview:'first line'});

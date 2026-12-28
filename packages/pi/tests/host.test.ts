@@ -1462,6 +1462,16 @@ test('Pi R3 sync.pull publishes thinking text by default while honoring redacted
     target: { session_id: created.session_id, binding_id: 'reason-default', },route:{workspace_id:'ws-a',mode:'continue',import:true},
     body: { view_id:'v',after: '0', limit: 256 }
   });
+  const tail = await host.exchange('alice', {
+    method:'host_exchange',revision:3,op:'history.page',
+    request_id:'6b968cd8-2440-43dd-8f98-25202035200e',
+    target:{session_id:created.session_id,binding_id:'reason-default'},
+    route:{workspace_id:'ws-a',view_id:'v',mode:'continue',import:true,native_window:4},
+    body:{limit:2},
+  });
+  const direct = JSON.parse(JSON.stringify(tail)).result;
+  assert.equal(direct.checkpoint.window_revision,4);
+  assert.deepEqual(direct.records,JSON.parse(JSON.stringify(res)).result.records.slice(-2));
   const raw = JSON.stringify(res);
   assert.match(raw, /visible default chain of thought/);
   assert.doesNotMatch(raw, /redacted secret/);
