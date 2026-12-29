@@ -1,5 +1,5 @@
 import { isAbsolute, toNamespacedPath } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { budgets } from './live-window.js';
 import { alias, nativeWindow, record, Rejection, row, type Row } from './session-exchange.js';
 
@@ -31,6 +31,7 @@ export function sqlitePath(file: string): string {
 // conversations outside this installation's own admitted turns.
 export class Journal {
   private readonly db: DatabaseSync;
+  private readonly legacyPage: StatementSync;
 
   constructor(file: string) {
     this.db = new DatabaseSync(sqlitePath(file));
@@ -50,6 +51,10 @@ export class Journal {
         );
         COMMIT;
       `);
+      // Node 22.14 can finalize a temporary statement during iteration.
+      // Keep the statement alive as long as this journal can serve a page.
+      this.legacyPage = this.db.prepare(`SELECT data FROM events WHERE session=? AND sequence>? AND sequence<=?
+        ORDER BY sequence LIMIT 256`);
       // An interrupted process may already have acted outside the journal.
       // Preserve its receipt and block further writes to that conversation.
       this.atomic(() => {
@@ -164,8 +169,7 @@ export class Journal {
     }
     const records: Row[] = [];
     let bytes = 0;
-    const rows = this.db.prepare(`SELECT data FROM events WHERE session=? AND sequence>? AND sequence<=?
-      ORDER BY sequence LIMIT 256`).iterate(session.id, after, cut);
+    const rows = this.legacyPage.iterate(session.id, after, cut);
     for (const item of rows) {
       const data = String(item.data);
       bytes += Buffer.byteLength(data) + 1;

@@ -30,6 +30,29 @@ test('journal seeks both ways, pins the snapshot through append and rejects fore
   assert.equal(j.history(session,{view_id:'old'}).records.length,256);
 });
 
+test('a byte-limited legacy page releases its cursor and the next read resumes exactly', t => {
+  const j = new Journal(':memory:');
+  t.after(() => j.close());
+  const session = {id:'legacy',root:'/',workspace:'w',title:'thread',sequence:0};
+  const other = {...session,id:'other'};
+  const view = {view_id:'old'};
+  const text = '分'.repeat(200_000);
+  j.message(session,'assistant',text);
+  j.message(session,'assistant',text);
+  j.message(other,'user','short');
+  const first = j.history(session,view);
+  assert.equal(first.records.length,1);
+  assert.equal(first.has_more,true);
+  const isolated = j.history(other,view);
+  assert.equal(isolated.records.length,1);
+  assert.equal(isolated.has_more,false);
+  const second = j.history(session,{...view,checkpoint:first.checkpoint});
+  assert.equal(second.records.length,1);
+  assert.notEqual(first.records[0]!.key,second.records[0]!.key);
+  assert.equal(second.has_more,false);
+  assert.deepEqual(j.history(session,view),first);
+});
+
 test('sparse offsets preserve cuts through hidden entries and inside an expanded event', async()=>{
   const raw=Array.from({length:1300},(_,i)=>({n:i===1299?5:i%400===0?2:0,id:i}));
   const count=(item:typeof raw[number])=>item.n;
