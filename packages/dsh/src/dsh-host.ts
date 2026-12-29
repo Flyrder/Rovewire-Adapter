@@ -8,7 +8,7 @@ import { createServer, type Socket } from 'node:net';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
-import { readQueue, updateQueue, type QueueController } from './dsh-queue.js';
+import { readQueue, updateQueue, type PassiveState, type QueueController } from './dsh-queue.js';
 import { DshInteractions } from './dsh-interactions.js';
 import { control, controlState, observedTurn, type Services } from './dsh-controls.js';
 import { DshWindow } from './dsh-live.js';
@@ -28,7 +28,6 @@ const FRAME_TIMEOUT_MS = 15_000;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const REQUEST_ID = /^[a-f0-9]{32}$/;
 
-type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 type Config = {
   port: number;
   hostRef?: string;
@@ -70,7 +69,6 @@ type Host = Context & {
       failures: { id: string }[]; routableProviders: string[];
     }>;
     create(input: { workspaceId: string; sessionId: string }): Promise<{ sessionId: string }>;
-    state(input: { sessionId: string }, signal: AbortSignal): Promise<PassiveState>;
     wait?(input: { sessionId: string; timeoutMs: number; maxMessages: number }, signal: AbortSignal):
       Promise<{ state: PassiveState; reason: 'idle' | 'input-required' | 'timeout' }>;
     follow?(input: { address: { kind: 'session'; sessionId: string }; assistantStream: true }, signal: AbortSignal): AsyncIterable<unknown>;
@@ -711,12 +709,12 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (x.op === 'live.pull' || x.op === 'live.baseline') {
             const turn = observedTurn(x.target.binding_id, observation.events);
             if (x.op === 'live.pull') {
-              return windows.get(sessionId)?.waitFor(turn, x.body, signal) ??
+              return windows.get(sessionId)?.waitFor(turn, x.body, signal, x.target.binding_id) ??
                 { rebaseline_required: true, reason: 'turn_ended' };
             }
             const live=windows.get(sessionId)??((await host.sessionController.state({sessionId},signal)).running?
               await follow(host,sessionId,windows,deadline):undefined);
-            return live?.baselineFor(turn, summary(controls.dialogs.peek(sessionId))) ?? idle();
+            return live?.baselineFor(turn, summary(controls.dialogs.peek(sessionId)), x.target.binding_id) ?? idle();
           }
           if (x.op === 'message.submit') {
             const mode=x.body.mode==='start'?'queue':x.body.mode;
@@ -765,10 +763,15 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             // between queued turns. Neither interval admits a new start.
             const occupied = current.running || pending.length > 0 || kinds.length > 0 ||
               (Array.isArray(q.queue) && q.queue.length > 0);
+            // A passive history has no live inbox. A new prompt can activate it.
+            // Preserve uncertainty when a live or pending queue cannot be read.
+            const inactive = current.active === false && current.running === false &&
+              current.queue === null && !occupied && !attempt;
             return status(caps,head,occupied?'managed_active':'detached_idle',write,{
               ...metadata(directory(host,sessionId,observation.events)),...(info.plan?{plan:info.plan}:{}),
               pending_interactions_summary:pending.length?summary(pending):summary(kinds.map(kind=>({kind})),!kinds.length,!!kinds.length),
-              queue:{status:q.queue?'current':'unknown',queue_revision:q.queue_proof??'unknown',persistence:'ephemeral',
+              queue:{status:q.queue?'current':inactive?'inactive':'unknown',
+                queue_revision:q.queue_proof??(inactive?'0':'unknown'),persistence:'ephemeral',
                 items:Array.isArray(q.queue)?q.queue.map(v=>({...v,truncated:false})):[],expired_queue:[]}},
               {can_cancel:write&&!!attempt,can_steer:write&&!!attempt,can_respond:write&&pending.length>0,
               ...(attempt ? {source:controls.origins.source(sessionId,observation.events),active_attempt_id:attempt,turn_id:attempt}

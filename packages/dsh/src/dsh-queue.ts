@@ -2,13 +2,13 @@ import { alias, Rejection, row, type LocalExchange, type Row } from '@rovewire-l
 
 type Text = { type: 'text'; text: string };
 type Action = { kind: 'edit'; content: Text[] } | { kind: 'remove' | 'steer' };
-type Sample = { running: boolean; pendingInput?: string[]; queue?: unknown[] | null };
+export type PassiveState = { running: boolean; active?: boolean; pendingInput?: string[]; queue?: unknown[] | null };
 export interface QueueController {
-  state(request: { sessionId: string }, signal: AbortSignal): Promise<Sample>;
+  state(request: { sessionId: string }, signal: AbortSignal): Promise<PassiveState>;
   updateQueue?(request: { sessionId: string; itemId: string; action: Action }): Promise<{ accepted: boolean }>;
 }
 
-function snapshot(binding: string, sample: Sample) {
+function snapshot(binding: string, sample: PassiveState) {
   const ids = new Map<string, string>();
   const queue: Row[] = [];
   let bytes = 0;
@@ -32,7 +32,7 @@ function snapshot(binding: string, sample: Sample) {
   return { ids, queue, proof: alias(binding, queue) };
 }
 
-export function readQueue(binding: string, sample: Sample): Row {
+export function readQueue(binding: string, sample: PassiveState): Row {
   if (!sample.queue) return { queue: null };
   const { queue, proof } = snapshot(binding, sample);
   return { queue, queue_proof: proof };

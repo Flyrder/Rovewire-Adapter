@@ -457,6 +457,15 @@ export function toolDetailsAllowed(x: LocalExchange, writer: boolean): boolean {
   return writer && x.route?.import === true && x.route.mode === 'continue';
 }
 
+// Preserve opaque execution identity even when the current reader cannot see
+// arguments or output. Invalid self-links cannot turn a call into its own child.
+function toolLinks(tool: Row) {
+  const {call_id, parent_call_id, root_call_id} = tool;
+  return typeof parent_call_id === 'string' && parent_call_id && parent_call_id !== call_id &&
+    typeof root_call_id === 'string' && root_call_id && root_call_id !== call_id
+    ? {parent_call_id, root_call_id} : {};
+}
+
 // Project detached frames or journal pages, never the shared writer's copy.
 // Traverse only protocol containers. Tool internals are an allow-list.
 export function toolView<T extends object>(result: T, allowed: boolean): T {
@@ -466,7 +475,7 @@ export function toolView<T extends object>(result: T, allowed: boolean): T {
     if (!row(block)) return;
     if (row(block.tool)) {
       const {call_id, name, phase, status, duration_ms} = block.tool;
-      block.tool = {call_id, name, phase, status, arguments_state:'restricted',
+      block.tool = {call_id, ...toolLinks(block.tool), name, phase, status, arguments_state:'restricted',
         ...(duration_ms !== undefined && {duration_ms})};
       block.availability = 'restricted';
     }
@@ -547,7 +556,7 @@ function durable(r:Row):Row{
     }
     const output = availability === 'available' ? lines.join('\n') : '';
     return {...r,payload:{block_id:r.entity_id,order:'0',revision,truncated:false,kind:end?'tool_result':'tool_call',
-      availability,tool:{call_id:p.call_id,name:p.name??'tool',
+      availability,tool:{call_id:p.call_id,...toolLinks(p),name:p.name??'tool',
         phase:end?'end':'start',status:p.status??'unknown',arguments_state:args,
         ...(Number.isSafeInteger(p.duration_ms) && Number(p.duration_ms)>=0 ? {duration_ms:String(p.duration_ms)} : {}),
         ...(args==='available'?{arguments:JSON.stringify(p.arguments)}:{}),...(output?{output}:{})}}};

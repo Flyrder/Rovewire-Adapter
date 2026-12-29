@@ -108,6 +108,36 @@ async function fixture(t: TestContext, sessionController: object, scoped = false
   return { open, ctx, workspace, events, dispose, track };
 }
 
+test('history without a live DSH inbox has an inactive ephemeral queue', options, async t => {
+  let sample: Row = {};
+  const { open } = await fixture(t, {
+    state: async () => sample,
+    wait: async () => ({ state: sample, reason: 'idle' }),
+  });
+  for (const [state, expected] of [
+    [{ active: false, running: false, queue: null }, 'inactive'],
+    [{ active: true, running: false, queue: [] }, 'current'],
+    [{ active: true, running: false, queue: null }, 'unknown'],
+    [{ running: false, queue: null }, 'unknown'],
+    [{ active: false, running: true, queue: null }, 'unknown'],
+    [{ active: false, running: false, pendingInput: ['approval'], queue: null }, 'unknown'],
+  ] as const) {
+    sample = state;
+    for (const command of [r3('state.read'), r3('state.wait', { after: '0', timeout_ms: 1000 })]) {
+      const rpc = await open();
+      rpc.client.end(frame(command));
+      const result = await rpc.result();
+      const queue = result.queue as Row;
+      assert.equal(queue.status, expected);
+      assert.deepEqual(queue.items, []);
+      if (expected === 'inactive') {
+        assert.equal(queue.persistence, 'ephemeral');
+        assert.equal((result.controls as Row).can_submit, true);
+      }
+    }
+  }
+});
+
 test('an incomplete frame cannot extend 15 s admission by sending more bytes', options, async t => {
   const state = t.mock.fn();
   const { open } = await fixture(t, { state });

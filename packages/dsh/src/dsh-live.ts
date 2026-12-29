@@ -23,6 +23,8 @@ function unpack(stream: unknown): Row[] {
         const position = index(chunk.index);
         const kind = type(chunk.blockType);
         blocks.set(position, { type: kind, ...(kind === 'text' || kind === 'reasoning' ? { text: '' } : { availability: ['restricted'] }) });
+      } else if (chunk.type === 'block-end' && row(chunk.block) && chunk.block.type === 'tool-call') {
+        blocks.set(index(chunk.index), { type: 'tool_call', id: chunk.block.id, name: chunk.block.name });
       } else if (chunk.type === 'block-end' && row(chunk.block) && (chunk.block.type === 'text' || chunk.block.type === 'reasoning')) {
         const kind = type(chunk.block.type);
         if (typeof chunk.block.text === 'string') blocks.set(index(chunk.index), { type: kind, text: chunk.block.text });
@@ -34,7 +36,12 @@ function unpack(stream: unknown): Row[] {
       const block = blocks.get(index(item.index));
       if (!block || block.type !== expected || !Array.isArray(item.texts) || item.texts.some(t => typeof t !== 'string')) return stale();
       block.text = String(block.text ?? '') + item.texts.join('');
-    } else if (item.type !== 'tool-call-chunks') return stale();
+    } else if (item.type === 'tool-call-chunks') {
+      const block = blocks.get(index(item.index));
+      if (!block || block.type !== 'tool_call') return stale();
+      block.id = item.id;
+      if (item.name) block.name = item.name;
+    } else return stale();
   }
   return [...blocks.entries()].map(([position, value]) => ({ ...value, position }));
 }
@@ -50,25 +57,49 @@ export class DshWindow extends TurnWindow{
   private stream?:string;
   private native?: { turn: number; after: number };
 
+  // Keep the provisional block stable while projecting the call identity used
+  // by durable history for each reader. Never replay partial argument strings.
+  private readonly calls = new Map<string, {id:string; name:string}>();
+  private proposed(block: string, call: Row) {
+    if (typeof call.id !== 'string' || !call.id || call.id.length > 512 ||
+        typeof call.name !== 'string' || !call.name) return;
+    const prior = this.calls.get(block);
+    if (prior && prior.id !== call.id) return stale();
+    if (prior?.name === call.name) return;
+    if (!prior && this.calls.size >= 256) return this.close();
+    const name = call.name.slice(0,256);
+    this.calls.set(block, {id:call.id, name});
+    this.tool(block, name, 'start', 'proposed');
+  }
+  private identify(block: unknown, binding: unknown) {
+    if (!row(block) || !row(block.tool)) return;
+    const entry = this.calls.get(String(block.block_id));
+    if (entry) block.tool.call_id = alias(binding, 'call', entry.id);
+  }
+
   // A window is shared by observers. Project copies, never the ring itself.
   // A subscriber can arrive before the first native stream frame.
   private matches(turn: Turn) {
     return turn && (!this.native ||
       (turn.turn === this.native.turn && turn.seq <= this.native.after));
   }
-  baselineFor(turn: Turn, pending?: Parameters<TurnWindow['baseline']>[0]): Row {
+  baselineFor(turn: Turn, pending?: Parameters<TurnWindow['baseline']>[0], binding: unknown = this.scope): Row {
     if (!turn || !this.matches(turn)) return idle();
     const base = this.baseline(pending);
     if (base.active) base.turn_id = base.attempt_id = turn.id;
+    if (Array.isArray(base.blocks)) for (const block of base.blocks) this.identify(block, binding);
     return base;
   }
-  async waitFor(turn: Turn, body: Row, signal?: AbortSignal): Promise<Row> {
+  async waitFor(turn: Turn, body: Row, signal?: AbortSignal, binding: unknown = this.scope): Promise<Row> {
     const ended = { rebaseline_required: true, reason: 'turn_ended' };
     if (!turn || !this.matches(turn)) return ended;
     const page = await this.wait(body, signal);
     if (!this.matches(turn)) return ended;
     if (Array.isArray(page.frames)) {
-      for (const frame of page.frames) frame.turn_id = frame.attempt_id = turn.id;
+      for (const frame of page.frames) {
+        frame.turn_id = frame.attempt_id = turn.id;
+        this.identify(frame.payload, binding);
+      }
     }
     return page;
   }
@@ -87,7 +118,7 @@ export class DshWindow extends TurnWindow{
     for(const v of unpack(active.stream)){
       const id=alias(this.stream,v.position);
       if(v.type==='text'||v.type==='reasoning')this.text(id,v.type,String(v.text??''),false,!!v.availability);
-      else this.tool(id,String(v.name??'tool'),'start','proposed');
+      else this.proposed(id, v);
     }
     return this.baseline();
   }
@@ -173,7 +204,7 @@ export class DshWindow extends TurnWindow{
       this.text(block,payload.type,String(payload.text??''),kind==='content.delta',!!payload.availability);
     }else if(payload.type==='tool_call'&&row(f.chunk)){
       const call=row(f.chunk.block)?f.chunk.block:f.chunk;
-      this.tool(block,String(call.name??'tool'),'start','proposed');
+      this.proposed(block, call);
     }
   }
 }

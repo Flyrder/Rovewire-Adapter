@@ -1,4 +1,5 @@
-import { validReply } from '@rovewire-labs/common/manifest';
+import { valid, validReply } from '@rovewire-labs/common/manifest';
+import { responses } from '@rovewire-labs/common/contract-data';
 import { randomUUID } from 'node:crypto';
 import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
@@ -374,6 +375,72 @@ test('DSH plain text rejects legacy submit, deduplicates replay and separates st
     equal((await exchange()).status, 'ok');
     match(JSON.stringify(await exchange('steer')), /stale_revision/);
     equal(prompts.length, order + 1);
+  }
+});
+
+test('DSH run_code keeps each dispatched tool on the R4 wire, including a result-only page', async t => {
+  const a = { rootCallId:'raw-root', parentCallId:'raw-root', subCallId:'raw-A', name:'read', arguments:{path:'a.md'} };
+  const b = { ...a, subCallId:'raw-B', arguments:{path:'b.md'} };
+  const events = [
+    {type:'tool/call', data:{callId:'raw-root',name:'run_code',arguments:{description:'Inspect files'}}},
+    {type:'tool/ptc-dispatch-start',data:a},
+    {type:'tool/ptc-dispatch-start',data:b},
+    {type:'tool/ptc-dispatch',data:{...b,isError:true,error:{code:'ENOENT',stack:'private'},content:[{type:'text',text:'missing'}]}},
+    {type:'tool/ptc-dispatch',data:{...a,isError:false,content:[{type:'text',text:'body A'}],meta:{raw:'private'}}},
+    {type:'tool/result',data:{message:{id:'r',toolCallId:'raw-root',isError:false,content:[{type:'text',text:'recovered'}]}}},
+  ].map((v,seq)=>({...v,seq}));
+  const host = await startHost(events, [], undefined, true);
+  t.after(host.close);
+  host.grants[0]!.write.push('b'.repeat(64));
+  const history = async (mode:string, limit:number) => {
+    const response = await host.read(undefined, {op:'host_exchange',exchange:{
+      method:'host_exchange',revision:3,request_id:randomUUID(),op:'history.page',
+      target:{session_id:'test',binding_id:'bound'},
+      route:{workspace_id:'w',session:'test',mode,view_id:'v',import:true,native_window:4},body:{limit}
+    }});
+    equal(response.status,'ok');
+    type Tool = {call_id:string;parent_call_id?:string;root_call_id?:string;name:string;status:string;arguments?:string;output?:string};
+    const {records} = (response.body as unknown as {result:{records:{payload:{tool:Tool}}[]}}).result;
+    for (const r of records) equal(valid(responses.$defs.Block, r.payload, responses), true);
+    return records.map(r => r.payload.tool);
+  };
+  const tools = await history('continue', 10);
+  deepStrictEqual(tools.map(t=>t.status),['running','running','running','failed','completed','completed']);
+  equal(tools[1]!.parent_call_id,tools[0]!.call_id);
+  equal(tools[3]!.root_call_id,tools[0]!.call_id);
+  equal(tools[1]!.call_id,tools[4]!.call_id);
+  equal(tools[2]!.call_id,tools[3]!.call_id);
+  equal(new Set(tools.map(t=>t.call_id)).size,3);
+  equal(tools[1]!.arguments,'{"path":"a.md"}');
+  equal(tools[1]!.output,undefined);
+  equal(tools[3]!.output,'missing\nENOENT');
+  equal(tools[4]!.output,'body A');
+  equal(tools[4]!.name,'read');
+  doesNotMatch(JSON.stringify(tools),/raw-|private/);
+  deepStrictEqual(await history('continue', 2), tools.slice(-2));
+  const read = await history('read',10);
+  equal(read[2]!.parent_call_id,read[0]!.call_id);
+  equal(read[3]!.status,'failed');
+  doesNotMatch(JSON.stringify(read),/raw-|private|a\.md|b\.md|missing|body A|ENOENT|recovered/);
+  for (const field of ['api_key=redact', 'x'.repeat(33000)]) {
+    const entry = projectDsh('scope',{seq:1,type:'tool/ptc-dispatch',data:{
+      ...a,arguments:{path:field},isError:false,content:[{type:'text',text:field}],
+    }},true);
+    doesNotMatch(JSON.stringify(entry),/redact|xxxx/);
+  }
+});
+
+test('DSH distinguishes cancelled programs and subcalls from failed tools by native code', () => {
+  for (const code of ['ABORTED','ABORTED_BEFORE_DISPATCH','APPROVAL_CANCELLED','EIO']) {
+    const error = {code, reason:'aborted'};
+    const status = code === 'EIO' ? 'failed' : 'cancelled';
+    const root = {message:{toolCallId:'root',isError:true},error};
+    const child = {subCallId:'a',name:'read',rootCallId:'root',parentCallId:'root',isError:true,error};
+    for (const [type,data] of [['tool/result',root],['tool/ptc-dispatch',child]] as const) {
+      const projected = projectDsh('scope',{seq:1,type,data})[0]!;
+      equal((projected.payload as {status:string}).status,status);
+      doesNotMatch(JSON.stringify(projected),/aborted/);
+    }
   }
 });
 

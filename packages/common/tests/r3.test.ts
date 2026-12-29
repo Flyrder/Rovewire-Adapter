@@ -10,12 +10,14 @@ import { validReply, validRequest, valid, manifest, reads } from '@rovewire-labs
 import { registry, responses } from '@rovewire-labs/common/contract-data';
 
 test('restricted history and frames retain status but cannot return a writer snapshot',()=>{
-  const block={availability:'available',tool:{call_id:'a',name:'read',phase:'end',status:'failed',
+  const block={availability:'available',tool:{call_id:'a',parent_call_id:'b',root_call_id:'c',name:'read',phase:'end',status:'failed',
     arguments_state:'available',arguments:'input-data',output:'output-data'}};
   const baseline={blocks:[block],records:[{payload:{blocks:[block]}},{payload:block}],frames:[{payload:block}]};
   const restricted=toolView(baseline,false);
   assert.doesNotMatch(JSON.stringify(restricted),/input-data|output-data/);
   assert.equal(restricted.records[0]!.payload && restricted.blocks[0]!.tool.status,'failed');
+  assert.equal(restricted.blocks[0]!.tool.parent_call_id,'b');
+  assert.equal(restricted.frames[0]!.payload.tool.root_call_id,'c');
   assert.match(JSON.stringify(toolView(baseline,true)),/input-data/);
 });
 import { exchange, respond, status, page, toolArguments, toolOutput, toolDetailsAllowed, toolView, type LocalExchange } from '@rovewire-labs/common/session-exchange';

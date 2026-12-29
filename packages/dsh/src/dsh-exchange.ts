@@ -2,6 +2,14 @@ import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } f
 
 type NativeEvent = { seq: number; time?: number; type: string; data: unknown };
 
+// An aborted dispatch is an error result in DSH. Match the recorded identity,
+// never infer cancellation from the text or from its enclosing program.
+function toolStatus(isError: unknown, error: unknown) {
+  if (row(error) && (error.code === 'ABORTED' || error.code === 'ABORTED_BEFORE_DISPATCH' ||
+      error.code === 'APPROVAL_CANCELLED')) return 'cancelled';
+  return isError === true || error ? 'failed' : 'completed';
+}
+
 // Match observedTurn's control target. DSH sequence numbers index the
 // observation. Search only the current turn, including across a page cut.
 function turnStart(events: readonly NativeEvent[], end: NativeEvent, turn: unknown) {
@@ -109,17 +117,23 @@ export function projectDsh(scope: string, event: NativeEvent, details = false, e
   } else if (type === 'tool/result' && row(data.message) && typeof data.message.toolCallId === 'string') {
     const result_id = ref('result', data.message.id ?? key);
     rows.push(record(key, 'tool.result', result_id, { result_id, call_id: ref('call', data.message.toolCallId),
-      status: data.message.isError === true || data.error ? 'failed' : 'completed',
+      status: toolStatus(data.message.isError, data.error),
       ...toolOutput(data.message.content, undefined, data.error, details) }, time));
   } else if ((type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') &&
       typeof data.subCallId === 'string' && typeof data.rootCallId === 'string' && typeof data.parentCallId === 'string') {
+    // DSH journals the same normalized arguments on both sides of a dispatch.
+    // A history window may begin at the result, without the start or parent.
     const call_id = ref('call', data.subCallId);
-    const links = { call_id, root_call_id: ref('call', data.rootCallId), parent_call_id: ref('call', data.parentCallId) };
+    const call = {
+      call_id, root_call_id: ref('call', data.rootCallId), parent_call_id: ref('call', data.parentCallId),
+      name: typeof data.name === 'string' && data.name ? data.name : 'tool',
+      ...toolArguments(data.arguments, details),
+    };
     if (type === 'tool/ptc-dispatch-start') {
-      rows.push(record(key, 'tool.changed', call_id, { ...links, name: data.name, status: 'running', arguments_state: 'withheld' }, time));
+      rows.push(record(key, 'tool.changed', call_id, { ...call, status: 'running' }, time));
     } else {
-      rows.push(record(key, 'tool.result', key, { ...links, result_id: key, status: data.isError ? 'failed' : 'completed',
-        content: [], availability: ['restricted'] }, time));
+      rows.push(record(key, 'tool.result', key, { ...call, result_id: key, status: toolStatus(data.isError, data.error),
+        ...toolOutput(data.content, undefined, data.error, details) }, time));
     }
   } else if (['turn/start', 'turn/end', 'step/start', 'step/end'].includes(type)) {
     const name = type.startsWith('step') ? 'step' : 'native_turn';
