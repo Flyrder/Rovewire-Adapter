@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { projectDsh } from '../src/dsh-exchange.js';
 import { DshWindow } from '../src/dsh-live.js';
 import { controlState, observedTurn, type Services } from '../src/dsh-controls.js';
 import type { LocalExchange } from '@rovewire-labs/common/session-exchange';
@@ -238,6 +239,43 @@ for (const trace of traces) test('DSH live reconnect and abandonment ' + trace.v
     live.close();
     reconnect.close();
   }
+});
+
+test('DSH tool call delta, resumed snapshot and durable history share a binding-specific identity', async () => {
+  const active = new DshWindow('session'), resumed = new DshWindow('session');
+  const begin = {type:'block-start',blockType:'tool-call',index:0};
+  const info = {id:'raw-id',index:0,name:'run_code'};
+  const attempt = {attemptId:'r',turn:1,step:1,startedAfterSeq:0};
+  const turn = observedTurn('binding',[{seq:0,type:'turn/start',data:{turn:1}}]);
+  const call = {seq:1,type:'tool/call',data:{callId:info.id,name:info.name}};
+  try {
+    active.start({assistantStream:{revision:0}});
+    active.push({...attempt,type:'start',revision:1});
+    const push = (index:number, chunk:object) => active.push({type:'chunk',index,attemptId:'r',revision:index+2,chunk});
+    push(0,begin);
+    push(1,{type:'tool-call-delta',...info,argumentsDelta:'sensitive'});
+    for (let i=2;i<102;i++) push(i,{type:'tool-call-delta',index:0,id:info.id,argumentsDelta:'a'});
+    push(102,{type:'block-end',index:0,block:{type:'tool-call',...info,arguments:'sensitive'}});
+    resumed.start({assistantStream:{revision:3,activeAttempt:{...attempt,nextIndex:2,stream:[
+      {type:'chunk',chunk:begin},{type:'tool-call-chunks',...info,args:['sensitive']},
+    ]}}});
+    for (const binding of ['binding','another','binding']) {
+      const key = projectDsh(binding,call)[0]!.entity_id;
+      for (const live of [active,resumed]) {
+        const base = live.baselineFor(turn,undefined,binding);
+        const page = await live.waitFor(turn,{epoch:base.epoch,after:'0'},undefined,binding);
+        type Block = {tool:{name:string;call_id:string;status:string}};
+        const blocks = base.blocks as Block[], frames = page.frames as {payload:Block}[];
+        assert.equal(blocks.length,1);
+        assert.equal(frames.length,1);
+        assert.equal(blocks[0]!.tool.name,'run_code');
+        assert.equal(blocks[0]!.tool.status,'proposed');
+        assert.equal(blocks[0]!.tool.call_id,key);
+        assert.equal(frames[0]!.payload.tool.call_id,key);
+        assert.doesNotMatch(JSON.stringify([base,page]),/raw-id|sensitive/);
+      }
+    }
+  } finally { active.close(); resumed.close(); }
 });
 
 test('DSH live stream and resume snapshot publish reasoning text by default', () => {
