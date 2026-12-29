@@ -150,11 +150,25 @@ export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {})
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { values } = parseArgs({ options: { catalog: { type: 'string' } } });
+  const { values } = parseArgs({ options: {
+    catalog: { type: 'string' },
+    'compare-frozen': { type: 'boolean' },
+  } });
+  assert.ok(!values['compare-frozen'] || values.catalog, '--compare-frozen requires --catalog');
   for (const id of ids) {
     validateDiscovery(id, json(join(root, 'packages', id, 'discovery.json')));
     readAdapter(id);
   }
-  validateCatalog(json(values.catalog ?? join(root, 'catalog.json')));
+  const frozenPath = join(root, 'catalog.json');
+  const catalog = json(values.catalog ?? frozenPath);
+  validateCatalog(catalog);
+  if (values['compare-frozen']) {
+    const frozen = json(frozenPath);
+    validateCatalog(frozen);
+    // Qualification is reviewed separately. Compare every artifact field for every ID.
+    const changed = ids.filter(id => !isDeepStrictEqual(catalog.adapters[id].artifacts, frozen.adapters[id].artifacts));
+    assert.ok(!changed.length, 'Rebuilt artifacts differ from catalog.json for ' + changed.join(', ') +
+      '. Review the rebuilt ZIPs and preserve the reviewed qualifications when refreshing the catalog.');
+  }
   console.log('Verified ' + ids.length + ' discovery rules, adapter manifests and catalog');
 }

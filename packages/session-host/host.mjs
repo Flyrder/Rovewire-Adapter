@@ -5,9 +5,9 @@ import { Journal } from '@rovewire-labs/common/journal';
 import { idle } from '@rovewire-labs/common/live-window';
 import { Inventory, title, appendNativeHistory, recordCompression } from './inventory.mjs';
 import {
-  alias, entry, exchange, isWrite, receipt, Rejection, respond, status,
+  alias, entry, exchange, isWrite, receipt, Rejection, respond, status, toolView,
 } from '@rovewire-labs/common/session-exchange';
-import { changedSettings, choices, compactCommand, directory, identifier, kimiBuiltin, normalize, page, profile, selection } from './controls.mjs';
+import { changedSettings, choices, compactCommand, directory, identifier, kimiBuiltin, normalize, page, profile, selection, selectable } from './controls.mjs';
 import { readChanges } from './changes.mjs';
 import { SessionPool } from './pool.mjs';
 import { prompt, Turn } from './turn.mjs';
@@ -72,7 +72,7 @@ export class Host {
   #controls(config) {
     return {
       model:!!config.models.length,
-      reasoning:!!config.reasoningOptions.length && config.models.some(m => m.id === config.model),
+      reasoning:config.reasoningOptions.some(selectable) && config.models.some(m => m.id === config.model),
       permission:!!config.permissions.length,
       mode:!!config.modes.length,
       commands:!!config.commands.length,
@@ -867,13 +867,17 @@ export class Host {
     }
     available();
     if (x.route?.import === true && ['history.page','sync.snapshot','sync.pull'].includes(op))
-      return this.#journal.history(s, x.route);
+      return toolView(this.#journal.history(s, x.route, op, body), writable);
     const run = this.#active.get(s.id);
     if (op === 'live.baseline') return run
-      ? run.window.baseline(run.interactions.summary, writable && run.peer === peer ? run.interactions.ids : [])
+      ? toolView(run.window.baseline(run.interactions.summary, writable && run.peer === peer ? run.interactions.ids : []), writable)
       : idle();
-    if (op === 'live.pull') return run ? run.window.wait(body, signal) :
-      {rebaseline_required:true, reason:'turn_ended'};
+    if (op === 'live.pull') {
+      if (!run) return {rebaseline_required:true, reason:'turn_ended'};
+      const frames = await run.window.wait(body, signal);
+      const current = this.#workspace(peer, target.workspace_id, false, false);
+      return toolView(frames, writable && current.write.includes(peer));
+    }
     if (op === 'state.read' || op === 'state.wait') {
       if (body.keys?.some(k => !sessionOperations[op].kinds.includes(k))) fault('unsupported_capability');
       const state = this.#state(s, writable, peer);

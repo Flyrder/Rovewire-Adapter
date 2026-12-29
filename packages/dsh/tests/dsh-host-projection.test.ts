@@ -61,7 +61,11 @@ async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLi
     workspaceRegistry: { list: () => [new class {
       get id(){return 'ws'} get path(){return dir} get sessionIds(){return ['test']}
     }()], get: () => ({ id: 'ws', path: 'workspace', sessionIds: ['test'] }) },
-    sessionQuery: { observeSession: async () => ({ header: {}, events, [Symbol.dispose]() {} }) },
+    sessionQuery: { observeSession: async (_id: string, options?: {projectionMode:string;signal:AbortSignal}) => {
+      equal(options?.projectionMode,'none');
+      equal(options?.signal instanceof AbortSignal,true);
+      return {header:{}, events, [Symbol.dispose]() {}};
+    } },
     sessionController: {
       list: async()=>({items:[{sessionId:'test',updatedAt:0}]}),
       observeEvent: async function* () { yield { type: 'ready' }; },
@@ -144,6 +148,35 @@ test('the projected DSH cursor stays contiguous across multiple pages and an all
   equal(live.body.cursor, 130);
   equal(live.body.more, false);
   doesNotMatch(JSON.stringify(live), /private-time-context|approval\/request/);
+});
+
+test('R3 history import keeps page cuts and never asks the native host for projections', async t => {
+  const host = await startHost(Array.from({length: 513}, (_, i) => user(i)));
+  t.after(host.close);
+  let checkpoint = '0';
+  const counts = [];
+  const keys = new Set<string>();
+  for (const more of [true, true, false, false]) {
+    const reply = await host.read(undefined, {op:'host_exchange', exchange:{
+      method:'host_exchange',revision:3,request_id:'8cc5afc1-2244-4fe8-b33f-200eb4071da1',
+      op:'history.page',target:{session_id:'test',binding_id:'bound'},
+      route:{workspace_id:'ws',session:'test',mode:'read',import:true,checkpoint},body:{limit:50}
+    }}) as unknown as {body:{result:{records:{key:string}[];checkpoint:string;has_more:boolean}}};
+    const page = reply.body.result;
+    equal(page.has_more,more);
+    counts.push(page.records.length);
+    for (const r of page.records) keys.add(r.key);
+    checkpoint=page.checkpoint;
+  }
+  equal(counts.join(','),'256,256,1,0');
+  equal(keys.size,513);
+  const direct = await host.read(undefined,{op:'host_exchange',exchange:{
+    method:'host_exchange',revision:3,request_id:'8cc5afc1-2244-4fe8-b33f-200eb4071da2',
+    op:'history.page',target:{session_id:'test',binding_id:'bound'},
+    route:{workspace_id:'ws',session:'test',mode:'read',view_id:'v',import:true,native_window:4},body:{limit:1}
+  }}) as unknown as {body:{result:{records:{key:string}[];checkpoint:{first:string}}}};
+  equal(direct.body.result.checkpoint.first,'513');
+  equal(direct.body.result.records[0]?.key,[...keys].at(-1));
 });
 
 test('R3 authenticated history isolates private sources and preserves pure media', async t => {
@@ -384,6 +417,41 @@ test('dynamic port and getter-backed DSH catalog filter both sessions and roots 
   deepStrictEqual(await list('b'),[0,0]);
 });
 
+test('DSH preserves the catalog title and current read scope when binding an archived session', async t => {
+  const host = await startHost([user(0)], [], undefined, true);
+  t.after(host.close);
+  let title = '回放 · 长会话';
+  Object.assign(host.ctx, {sessionController:{
+    list:async () => ({items:[{sessionId:'test',updatedAt:0,projections:{values:{title}}}]}),
+  }});
+  const target = {host_ref:'dsh:test'};
+  const exchange = (op:string, fields:object) => host.read(undefined, {
+    op:'host_exchange', exchange:{method:'host_exchange',op,revision:3,request_id:randomUUID(),...fields},
+  });
+  type Entry = {native_handle:string;title:string;read_only:boolean};
+  const first = async () => {
+    const res = await exchange('catalog.list',{target,body:{}}) as unknown as {body:{result:{sessions:Entry[]}}};
+    return res.body.result.sessions[0]!;
+  };
+  const row = await first();
+  equal(row.title,title);
+  equal(row.read_only,true);
+  const bind = (mode:string) => exchange('session.bind',{
+    target:{...target,workspace_id:'w'},body:{native_handle:row.native_handle,mode},
+    if_match:{profile_epoch:capabilities({hostRef:target.host_ref,port:0,tokenFile:''}).profile_epoch},
+  });
+  match(JSON.stringify(await bind('continue')),/grant_denied/);
+  title='更新过的标题';
+  const bound = await bind('read') as unknown as {body:{result:{session:Entry}}};
+  equal(bound.body.result.session.title,title);
+  equal(bound.body.result.session.read_only,true);
+  host.grants[0]!.write.push('b'.repeat(64));
+  equal((await first()).read_only,false);
+  const resumed = await bind('continue') as unknown as {body:{result:{session:Entry}}};
+  equal(resumed.body.result.session.title,title);
+  equal(resumed.body.result.session.read_only,false);
+});
+
 test('unknown granted folder is listed virtually and registered once on first authorized create',async t=>{
   const h=await startHost([],[],undefined,true);
   t.after(h.close);
@@ -590,4 +658,120 @@ test('DSH model.list calls the catalog with the Cordis receiver it was read from
   equal(validReply(reply.body),true);
   deepStrictEqual((reply.body as unknown as {result:{models:unknown[]}}).result.models,
     [{provider_id:'local',model_id:'alpha',label:'Alpha',available:true,efforts:[]}]);
+});
+
+test('paging a frozen DSH observation does not scan distant events again', async t => {
+  const events = Array.from({length: 1024}, (_, i) => user(i));
+  let visits = 0;
+  const early = events[12]!;
+  Object.defineProperty(events, 12, {get() { visits++; return early; }});
+  Object.freeze(events);
+  const host = await startHost(events);
+  t.after(host.close);
+  type Page = {records: {key: string}[]; checkpoint: {head:string;first:string}};
+  const read = async (previous?: Page['checkpoint']) => {
+    const response = await host.read(undefined, {op:'host_exchange',exchange:{
+      method:'host_exchange',revision:3,request_id:randomUUID(),target:{session_id:'test',binding_id:'bound'},
+      op:'history.page',route:{workspace_id:'ws',mode:'continue',session:'test',
+        import:true,native_window:4,view_id:'v',checkpoint:previous},
+      body:previous ? {before:previous.first,through:previous.head,limit:50} : {limit:50},
+    }}) as unknown as {body:{result:Page}};
+    return response.body.result;
+  };
+  const tail = await read();
+  equal(tail.records.length, 50);
+  equal(visits > 0, true);
+  visits = 0;
+  const older = await read(tail.checkpoint);
+  equal(older.records.length, 50);
+  equal(Number(older.checkpoint.first) + 50, Number(tail.checkpoint.first));
+  equal(visits, 0);
+});
+
+test('turn/end closes only unanswered tools after the last published cursor', async t => {
+  const events: FixtureEvent[] = [
+    {seq:0,type:'turn/start',data:{turn:1}},
+    {seq:1,type:'tool/call',data:{callId:'done',name:'read'}},
+    {seq:2,type:'tool/result',data:{message:{id:'result',toolCallId:'done',content:[]}}},
+    {seq:3,type:'tool/call',data:{callId:'open',name:'write'}},
+    {seq:4,type:'tool/ptc-dispatch-start',data:{rootCallId:'open',parentCallId:'open',subCallId:'child'}},
+  ];
+  const host = await startHost(events);
+  t.after(host.close);
+  type Page = {records:{kind:string;payload:{turn_id?:string;status?:string;tool?:{status:string;call_id:string}}}[];
+    checkpoint:{head:string}};
+  const read = async (previous?: Page['checkpoint']) => {
+    const response = await host.read(undefined,{op:'host_exchange',exchange:{
+      method:'host_exchange',revision:3,request_id:randomUUID(),target:{session_id:'test',binding_id:'bound'},
+      op:previous ? 'sync.pull' : 'history.page',route:{workspace_id:'ws',mode:'continue',session:'test',
+        import:true,native_window:4,view_id:'v',checkpoint:previous},
+      body:previous ? {view_id:'v',after:previous.head,limit:50} : {limit:50},
+    }}) as unknown as {body:{result:Page}};
+    return response.body.result;
+  };
+  const start = await read();
+  const open = start.records.slice(-2).map(v=>v.payload.tool!.call_id);
+  events.push({seq:5,type:'assistant/message',data:{message:{role:'assistant',id:'hidden',
+    source:{kind:'internal'},content:[{type:'tool-call',id:'hidden-call'}]}}});
+  events.push({seq:6,type:'turn/end',data:{turn:1,reason:{kind:'aborted',reason:{kind:'user'}}}});
+  const end = await read(start.checkpoint);
+  deepStrictEqual(end.records.map(r=>r.kind),['tool.result','tool.result','turn.changed']);
+  deepStrictEqual(end.records.slice(0,2).map(r=>r.payload.tool!.call_id),open);
+  deepStrictEqual(end.records.slice(0,2).map(r=>r.payload.tool!.status),['cancelled','cancelled']);
+  equal(end.records.at(-1)?.payload.status,'interrupted');
+  equal(end.records.at(-1)?.payload.turn_id,start.records[0]?.payload.turn_id);
+  deepStrictEqual((await read()).records,[...start.records,...end.records]);
+  deepStrictEqual((await read(end.checkpoint)).records,[]);
+});
+
+test('a queued receipt links a fast turn only through its first native user RPC', async t => {
+  const events: FixtureEvent[] = [];
+  const h = await startHost(events);
+  t.after(h.close);
+  const ctx = h.ctx as unknown as {
+    get(name:string):unknown;
+    sessionController:{prompt(input:{requestId:string}):Promise<{accepted:boolean}>};
+  };
+  const session = {id:'test',get seq(){return events.length},snapshotEvents:(i:number)=>events.slice(i)};
+  ctx.get = name => name === 'agents' ? new Map([['test',{session,status:'idle'}]]) : undefined;
+  for (const own of [true,false]) {
+    ctx.sessionController.prompt = async ({requestId}) => {
+      const seq = events.length;
+      const input = (i:number,rpcId:string) => ({seq:i,type:'user/message',data:{
+        id:'user-'+i,role:'user',content:[],source:{kind:'user',rpcId},
+      }});
+      events.push({seq,type:'turn/start',data:{turn:1}},input(seq+1,own ? requestId : 'other'));
+      if (!own) events.push(input(seq+2,requestId));
+      events.push({seq:events.length,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+      return {accepted:true};
+    };
+    const call = async (op:string,body:object) => {
+      const reply = await h.read(undefined,{op:'host_exchange',exchange:{
+        method:'host_exchange',revision:3,request_id:randomUUID(),op,body,
+        target:{session_id:'test',binding_id:'bound'},
+        route:{workspace_id:'ws',session:'test',mode:'continue',view_id:'v',
+          ...(op==='history.page' && {import:true,native_window:4})},
+        ...(op==='message.submit' && {if_match:{profile_epoch:capabilities().profile_epoch,head:String(events.length)}}),
+      }});
+      equal(reply.status,'ok');
+      equal('result' in reply.body,true);
+      if (op==='message.submit') equal(validReply(reply.body),true);
+      return (reply.body as unknown as {result:{
+        receipt:{turn_id?:string;state:string};records:{payload:{turn_id?:string}}[];
+        controls:{source:string;turn_id?:string;active_attempt_id?:string;can_cancel:boolean};
+      }}).result;
+    };
+    const {receipt} = await call('message.submit',{mode:'start',client_message_id:'echo',
+      content:[{id:'text',type:'text',text:'fixture'}]});
+    equal(receipt.state,'queued');
+    const {records} = await call('history.page',{limit:50});
+    const terminal = records.at(-1)!.payload.turn_id;
+    equal(typeof terminal,'string');
+    equal(receipt.turn_id,own ? terminal : undefined);
+    const {controls} = await call('state.read',{});
+    equal(controls.source,own ? 'panel' : 'native');
+    equal(controls.can_cancel,false);
+    equal(controls.turn_id,undefined);
+    equal(controls.active_attempt_id,undefined);
+  }
 });

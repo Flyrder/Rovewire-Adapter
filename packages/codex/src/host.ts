@@ -5,8 +5,8 @@ import {join,relative,isAbsolute} from 'node:path';
 import {realpathSync} from 'node:fs';
 import {manifest,lanes,reads,resources,summary} from '@rovewire-labs/common/manifest';
 import {TurnWindow,Windows,idle} from '@rovewire-labs/common/live-window';
-import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,type LocalExchange} from '@rovewire-labs/common/session-exchange';
-import {head,history,importPage} from './history.js';
+import {isWrite,alias,entry,exchange,receipt,Rejection,respond,status,toolView,type LocalExchange} from '@rovewire-labs/common/session-exchange';
+import {head,history,importPage,observeHead,readWindow} from './history.js';
 import {model,models} from './models.js';
 import {namedProfile,policy,profiles} from './permissions.js';
 import {active} from './controls.js';
@@ -265,6 +265,16 @@ export class Host{
     const ws=target.workspace_id;
     const space=this.config.workspaces[ws];
     if(!space?.read.includes(peer))throw new Rejection('grant_denied');
+    // An RPC can outlive the workspace configuration that authorized it.
+    // Never continue a scan with a newly installed grant, even for the same ID.
+    const checkRead=()=>{
+      checkDeadline(signal);
+      if(this.config.workspaces[ws]!==space||!space.read.includes(peer))throw new Rejection('grant_denied');
+    };
+    const scopedReader:ReadApi={call(method,params){
+      checkRead();
+      return reader.call(method,params);
+    }};
     if(op==='session.create'||op==='session.bind'){
       const create=op==='session.create',mode=create?'continue':body.mode;
       if(mode==='continue'&&!space.write.includes(peer)||create&&!space.create.includes(peer))throw new Rejection('grant_denied');
@@ -273,13 +283,13 @@ export class Host{
       if(!thread)throw new Rejection('not_found');
       const id=thread.id, native=handle(this.config.host,ws,id);
       const binding_id=alias(peer,native,mode);
-      const items=create?[]:await history(reader,id);
-      if(!create)checkDeadline(signal);
+      const current=create?head([]):(await observeHead(scopedReader,id,signal)).head;
+      if(!create)checkRead();
       this.journal.put({id,ws,mode,provider:thread.modelProvider},'binding',peer,binding_id);
       const [where,from]=await Promise.all([this.presence(thread,pool.members.get(id)),this.forkedFrom(thread)]);
       return {receipt:receipt(x),session_id:id,binding_id,mode,session:{...entry(native,ws,thread.name??thread.preview??'',
         mode==='read',where),...(from?{forked_from:from}:{})},manifest:this.capabilities,view_id:alias(native,peer),persisted:!create,
-        head:head(items)};
+        head:current};
     }
     const binding=this.journal.get('binding',peer,target.session_id);
     const writable=space.write.includes(peer)&&binding?.mode==='continue'&&x.route?.mode==='continue';
@@ -351,11 +361,11 @@ export class Host{
         this.journal.put({saved:true},'persisted',newId);
         const from=await this.forkedFrom(fresh);
         const where=await this.presence(fresh,writer);
-        const items=await history(this.domain.reader,newId);
+        const current=await observeHead(this.domain.reader,newId);
         return {receipt:receipt(x),session_id:newId,binding_id:newBinding,mode:'continue',
           session:{...entry(native,ws,sourceTitle(fresh)||inherited||DEFAULT_FORK_TITLE,false,where),
             ...(from?{forked_from:from}:{})},
-          manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:head(items),parent_session_id:sourceId};
+          manifest:this.capabilities,view_id:alias(native,peer),persisted:true,head:current.head,parent_session_id:sourceId};
       }catch{throw new Rejection('outcome_unknown')}
     }
     if(op==='state.wait'){
@@ -408,18 +418,42 @@ export class Host{
     }
     if(op==='live.baseline'){
       const pending=feed?.cards.list()??[];
-      return windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle();
+      return toolView(windows.current(id)?.baseline(summary(pending),owner&&writable?pending.map(v=>v.interaction_id):[])??idle(),writable);
     }
-    if(op==='live.pull')return windows.current(id)?.wait(body,signal)??{rebaseline_required:true,reason:'turn_ended'};
+    if(op==='live.pull'){
+      const result=await windows.current(id)?.wait(body,signal)??{rebaseline_required:true,reason:'turn_ended'};
+      checkRead();
+      return toolView(result,writable&&space.write.includes(peer));
+    }
     if(op.startsWith('changes.'))return (feed?.changes??new Changes()).read(x);
     const fresh=w&&!this.journal.get('persisted',id)&&!w.info.thread?.turns?.length&&!w.attempt;
     const t=fresh?w.info.thread:(await reader.call('thread/read',{threadId:id,includeTurns:false})).thread;
     if(t.id!==id||!samePath(t.cwd,space.root)||binding.provider!==t.modelProvider)throw new Rejection('stale_binding');
-    const items=fresh?[]:await history(reader,id);
-    checkDeadline(signal);
-    if(items.length)this.journal.put({saved:true},'persisted',id);
-    if(x.route?.import)return importPage(x,items);
-    const current=head(items);
+    if(x.route?.import){
+      const result:Native=!fresh&&x.route.native_window===4
+        ?await readWindow(x,scopedReader,id,signal)
+        :await importPage(x,fresh?[]:await history(scopedReader,id,signal),signal);
+      checkRead();
+      if(result.records?.length||Number(result.checkpoint?.extent)>0)this.journal.put({saved:true},'persisted',id);
+      return toolView(result,writable&&space.write.includes(peer));
+    }
+    const revision=async()=>{
+      if(fresh)return head([]);
+      const observed=await observeHead(scopedReader,id,signal);
+      checkRead();
+      if(observed.length)this.journal.put({saved:true},'persisted',id);
+      return observed.head;
+    };
+    // Listing options depends on the bound provider, not on every turn.
+    // Respect an explicit head precondition if one was supplied.
+    if(op==='model.list'||op==='permission.list'){
+      if(x.if_match?.head&&x.if_match.head!==await revision())throw new Rejection('stale_revision');
+      const result=op==='model.list'?await models(scopedReader,x,t.modelProvider):
+        {has_more:false,items:await profiles(scopedReader),current:policy(w?.info??{})};
+      checkRead();
+      return result;
+    }
+    const current=await revision();
     const shared=this.install.sharedEndpoint&&!w?.active&&t.status?.type==='active'
       ?await nativeTurn(reader,id):undefined;
     const duringTurn=op==='message.submit'&&(body.mode==='steer'||body.mode==='queue');
@@ -440,6 +474,7 @@ export class Host{
       const lineage=from?{forked_from:from}:{};
       // Finish every native read before taking a synchronous control snapshot:
       // turn/completed can clear the current turn at any await.
+      checkRead();
       const pending=feed?.cards.list()??[];
       const observed=model({...w?.info,...t});
       const permissions=policy(w?.info??{});
@@ -451,12 +486,8 @@ export class Host{
         {can_steer:control,can_cancel:control,can_release:!this.install.sharedEndpoint&&!!w?.idle&&!w.draining&&owner&&writable,can_respond:control&&!!pending.length,
           ...(control?{active_attempt_id:w.attempt,turn_id:w.turn}:{})});
     }
-    if(op==='model.list')return models(reader,x,t.modelProvider);
     const observed=model({...w?.info,...t});
     const permissions=policy(w?.info??{});
-    if(op==='permission.list'){
-      return {has_more:false,items:await profiles(reader),current:permissions};
-    }
     if(op.endsWith('.select')){
       if(shared||w&&!owner||w?.active)throw new Rejection('session_busy');
       const value=op==='permission.select'?permissions:observed;
@@ -531,7 +562,7 @@ export class Host{
     if(this.install.sharedEndpoint&&t.status?.type==='active'&&!w?.active)throw new Rejection('external_locked');
     const writer=await this.open(peer,id,space.root,x,signal,t);
     return writer.write(async()=>{
-      if(writer.active||!fresh&&head(await history(reader,id))!==current)throw new Rejection('stale_revision');
+      if(writer.active||!fresh&&(await observeHead(reader,id,signal)).head!==current)throw new Rejection('stale_revision');
       if(!fresh){
         const queue=await readQueue(preflight(writer.rpc,signal),id);
         if(queue.items.length&&body.acknowledged_queue_revision!==queue.queue_revision)

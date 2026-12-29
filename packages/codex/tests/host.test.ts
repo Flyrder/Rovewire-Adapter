@@ -323,6 +323,91 @@ test('fork_latest stops an expired source scan but completes observation after n
   assert.equal(world.forkCalls.length,1);
 });
 
+test('Codex option directories use the bound provider without replaying thread history',async t=>{
+  const world=new FakeService('');
+  world.add('large');
+  const env=setup(world,{shared:true});
+  t.after(()=>{closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true})});
+  const opened=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.bind',{
+    native_handle:alias('codex:test','ws','large'),mode:'read'
+  },{});
+  const state={target:{session_id:'s',binding_id:'b'},route:{
+    workspace_id:'ws',session:opened.result.binding_id,mode:'read',view_id:'v'}};
+  let scans=0;
+  const read=world.readerCall.bind(world);
+  world.readerCall=async(method,params)=>{
+    if(method==='thread/turns/list')scans++;
+    if(method==='modelProvider/list')return {data:[{id:'loop'}]};
+    if(method==='model/list')return {data:[{id:'current',supportedReasoningEfforts:[{reasoningEffort:'high'}]}]};
+    if(method==='permissionProfile/list')return {data:[{id:'named',allowed:true}]};
+    return read(method,params);
+  };
+  const models=await call(env,state,'model.list');
+  assert.deepEqual(models.result.models[0].efforts,['high']);
+  assert.equal(models.result.models[0].provider_id,'loop');
+  assert.equal((await call(env,state,'permission.list')).result.items[0].id,'named');
+  assert.equal(scans,0);
+  world.threads.get('large')!.modelProvider='another';
+  assert.equal((await call(env,state,'model.list')).error.code,'stale_binding');
+  assert.equal(scans,0);
+});
+
+test('a replaced read grant stops the next Codex page and discards the in-flight reply',async t=>{
+  const world=new FakeService('');
+  world.add('history');
+  const env=setup(world,{shared:true});
+  t.after(()=>{closeJournal(env.host);rmSync(env.dir,{recursive:true,force:true})});
+  const opened=await call(env,{target:{host_ref:'codex:test',workspace_id:'ws'}},'session.bind',{
+    native_handle:alias('codex:test','ws','history'),mode:'read'
+  },{});
+  const state={target:{session_id:'s',binding_id:'b'},route:{
+    workspace_id:'ws',session:opened.result.binding_id,mode:'read',view_id:'v',import:true,native_window:4}};
+  let pages=0;
+  const read=world.readerCall.bind(world);
+  const ws=env.host.config.workspaces.ws!;
+  world.readerCall=async(method,params)=>{
+    if(method!=='thread/turns/list')return read(method,params);
+    pages++;
+    env.host.config.workspaces.ws={...ws,read:[]};
+    return {data:[turn('t','completed','private')],nextCursor:params.cursor?null:'more'};
+  };
+  const result=await call(env,state,'history.page');
+  assert.equal(result.error?.code,'grant_denied');
+  assert.equal(result.result,undefined);
+  assert.equal(pages,1);
+});
+
+test('direct history uses the bound Codex thread and resets a rewritten prefix',async t=>{
+  const world=new FakeService('');
+  world.add('history-thread',{name:'History'});
+  const turns=[turn('t1','completed','one'),turn('t2','completed','two')];
+  world.turns.set('history-thread',turns);
+  const env=setup(world);
+  t.after(()=>{
+    for(const w of world.pool.members.values())w.closed=true;
+    disposeLockProbes();
+    closeJournal(env.host);
+    rmSync(env.dir,{recursive:true,force:true});
+  });
+  const target={host_ref:'codex:test',workspace_id:'ws'};
+  const open=await call(env,{target},'session.bind',{
+    native_handle:alias('codex:test','ws','history-thread'),mode:'read'
+  },{});
+  assert.ok(!open.error);
+  const route={session:open.result.binding_id,workspace_id:'ws',mode:'read',view_id:'v',import:true};
+  const bound={session_id:'s',binding_id:'b'};
+  const all=await call(env,{target:bound,route},'history.page');
+  const direct={...route,native_window:4};
+  const latest=await call(env,{target:bound,route:direct},'history.page',{limit:2});
+  assert.equal(latest.result.checkpoint.window_revision,4);
+  assert.deepEqual(latest.result.records,all.result.records.slice(-2));
+  const resume={target:bound,route:{...direct,checkpoint:latest.result.checkpoint}};
+  world.turns.set('history-thread',[turn('t1','completed','modified'),turns[1]!]);
+  const result=await call(env,resume,'history.page',{limit:2});
+  assert.equal(result.result.resync_required,true);
+  assert.equal(result.result.records,undefined);
+});
+
 test('fork_latest forks through the last completed turn, records lineage and keeps the source intact',async t=>{
   const world=new FakeService('');
   world.add('source-thread',{name:'Origin thread',preview:'first line'});

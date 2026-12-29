@@ -36,6 +36,12 @@ async function sessionPanel() {
           manifest:{profile_epoch:'p',operations:{'live.baseline':{enabled:true},'live.pull':{enabled:true}}}}};
         case 'state.read':return {result:{head:'0',profile_epoch:'p',state:host.state,pending:[host.revision]}};
         case 'history.page':return {result:{cut:String(host.revision),records:host.records}};
+        case 'input.candidates':
+          assert.equal(body.kind, 'command');
+          assert.equal(body.query, '');
+          if (body.page === undefined) return {result:{items:[{id:'start'}],has_more:true,next:'next'}};
+          assert.equal(body.page, 'next');
+          return {result:{items:[{id:'end'}],has_more:false}};
         case 'live.baseline':return {result:{epoch:'epoch',after:String(host.revision),active:true,attempt_id:'a',
           blocks:[{block_id:'part',order:'0',kind:'text',text:'revision '+host.revision}]}};
         case 'live.pull':
@@ -55,8 +61,21 @@ async function sessionPanel() {
     return result.view as { confirmedCursor: string; running: boolean; drafts: { text: string }[];
       rows: { text: string }[]; projections: { value: string }[]; pending: number[] };
   }
-  return { calls, host, request };
+  return { calls, host, request, commands: () => panel.action({
+    type:'inputCandidates', kind:'command', query:'', sessionRoute, sessionId:'native',
+  }) };
 }
+
+test('command discovery follows the native continuation without invoking a command', async () => {
+  const {request,commands,calls} = await sessionPanel();
+  await request('open');
+  calls.length = 0;
+  const result = await commands();
+  assert.ok('candidates' in result);
+  assert.deepEqual(result.candidates, [{id:'start'},{id:'end'}]);
+  assert.deepEqual(calls.filter(op => op === 'input.candidates'), ['input.candidates','input.candidates']);
+  assert.equal(calls.includes('command.invoke'), false);
+});
 
 test('non-busy refreshes still update committed state without consuming hidden live deltas', async () => {
   const { calls, host, request } = await sessionPanel();

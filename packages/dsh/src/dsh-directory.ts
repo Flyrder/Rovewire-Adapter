@@ -2,19 +2,24 @@ import {alias,row, Rejection, type LocalExchange, type Row } from '@rovewire-lab
 
 type Event = { seq: number; type: string; data: unknown };
 type ModelChoice = { provider: string; model: string; reasoningEffort?: string };
-type Agent = { session: { id: string }; model?: { current(): ModelChoice | undefined } };
-type Option = { value: string; name: string; description?: string };
+type Agent = { session: { id: string; events?: readonly Event[] }; model?: { current(): ModelChoice | undefined } };
+type Option = { value: string; name: string; description?: string; disabled?: boolean; available?: boolean; selectable?: boolean };
 type Services = {
   agents: { get(id: string): Agent | undefined };
   commands: {
     list(agent: Agent): { name: string; description: string }[];
-    execute(agent: Agent, line: string, attachments: never[], signal: AbortSignal):
+    execute(agent: Agent, line: string, input: never[] | AbortSignal, signal?: AbortSignal):
       Promise<{ commandId: string; result: { kind: string; text?: string } } | undefined>;
   };
   fileReferences: { list(agent: Agent, query: string, signal: AbortSignal): Promise<{ path: string; kind: string }[]> };
-  permissionPresets: {
+  permissionPresets: ({
     current(session: Agent['session']): string;
     catalog(): { options: Option[] };
+  } | {
+    readonly names: readonly string[];
+    optionOf(name: string): Option;
+    current(events: readonly Event[]): string;
+  }) & {
     set?(session: Agent['session'], name: string): void;
     setPreset?(request: { sessionId: string; preset: string }): { currentValue: string };
   };
@@ -23,7 +28,7 @@ type Services = {
     diff(id: string, seq: number, index: number, signal: AbortSignal): Promise<Row | undefined>;
   };
   sessionController: {
-    selectModel?(input: { sessionId: string; provider: string; model: string }): Promise<{ selected: { provider: string; model: string } }>;
+    selectModel?(input: ModelChoice & { sessionId: string }): Promise<{ selected: ModelChoice }>;
   };
 };
 
@@ -40,14 +45,24 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
   };
   const presets = get('permissionPresets');
   function permissions() {
-    if (!presets?.catalog) return null;
-    const current = agent ? presets.current(agent.session) : last('permission/preset').preset;
-    const items = presets.catalog().options.map(o => ({ id: o.value, label: o.name,
-      description: o.description ?? '', selectable: !!agent && !!(presets.set || presets.setPreset) }));
+    if (!presets) return null;
+    let current: unknown;
+    let options: Option[];
+    if ('catalog' in presets) {
+      current = agent ? presets.current(agent.session) : last('permission/preset').preset;
+      options = presets.catalog().options;
+    } else if (Array.isArray(presets.names) && presets.optionOf) {
+      current = presets.current(agent?.session.events ?? events);
+      options = presets.names.map(name => presets.optionOf(name));
+      if (current === 'custom') options.push(presets.optionOf(current));
+    } else return null;
+    const editable = !!agent && !!(presets.set || presets.setPreset);
+    const items = options.map(o => ({
+      id: o.value, label: o.name, description: o.description ?? '',
+      selectable: editable && o.value !== 'custom' && !o.disabled && o.selectable !== false && o.available !== false,
+    }));
     if (typeof current === 'string' && !items.some(i => i.id === current)) {
-      items.push({ id: current, label: current === 'custom' ? 'Custom' : current,
-        description: current === 'custom' ? 'Current sandbox and approval settings do not match a preset.' : '',
-        selectable: false });
+      items.push({ id: current, label: current, description: '', selectable: false });
     }
     return { items, current, sandbox: last('sandbox/mode').mode, approval: last('approval/policy').policy,
       live: !!agent };
@@ -74,37 +89,51 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     const receipt = { receipt_id, state: 'completed' };
     const unsupported = (): never => { throw new Rejection('unsupported_capability'); };
     const invalid = (): never => { throw new Rejection('unsupported_semantics'); };
-    if (x.op === 'model.select') {
+    if (x.op === 'model.select' || x.op === 'reasoning.select') {
       if (!controller?.selectModel) return unsupported();
       const m = body.model;
       if (body.scope !== 'session_and_host_default' || !row(m) || Object.keys(m).length !== 2 ||
           typeof m.provider !== 'string' || typeof m.model_id !== 'string') return invalid();
       if (busy) throw new Rejection('session_busy');
-      const { selected } = await controller.selectModel({ sessionId, provider: m.provider, model: m.model_id });
+      const choice: ModelChoice = { provider: m.provider, model: m.model_id };
+      if (x.op === 'reasoning.select') {
+        const active = status().model;
+        if (active?.provider !== m.provider || active.model_id !== m.model_id ||
+            typeof body.reasoning_effort !== 'string' || !body.reasoning_effort) return invalid();
+        choice.reasoningEffort = body.reasoning_effort;
+      }
+      const { selected } = await controller.selectModel({ sessionId, ...choice });
       const observed = get('agents')?.get(sessionId)?.model?.current();
-      if (selected.provider !== m.provider || selected.model !== m.model_id ||
-          observed?.provider !== m.provider || observed.model !== m.model_id) throw new Rejection('outcome_unknown');
+      const matches = (value?: ModelChoice) => value?.provider === choice.provider && value.model === choice.model &&
+        (choice.reasoningEffort === undefined || value.reasoningEffort === choice.reasoningEffort);
+      if (!matches(selected) || !matches(observed)) throw new Rejection('outcome_unknown');
       return { receipt: { ...receipt, scope_effect: body.scope }, session: { model: m, state: 'idle' } };
     }
     if (!agent) return unsupported();
     if (x.op === 'input.candidates') {
       const query = body.query ?? '';
-      if (body.page !== undefined || typeof query !== 'string' || query.length > 512) return invalid();
+      if (typeof query !== 'string' || query.length > 512) return invalid();
       if (body.kind === 'file' && files?.list) {
+        if (body.page !== undefined) return invalid();
         if (/^(?:[/\\~]|[a-z]:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(query)) return invalid();
         const candidates = (await files.list(agent, query, signal)).slice(0, 100)
           .map(f => ({ id: f.path, label: f.path, kind: 'file', type: f.kind }));
         return { candidates };
       }
       if (body.kind !== 'command' || !commands?.list) return unsupported();
-      return { candidates: commands.list(agent).filter(c => c.name.includes(query)).slice(0, 100)
+      const search = query.toLowerCase();
+      return { candidates: commands.list(agent).filter(c => c.name.toLowerCase().includes(search))
         .map(c => ({ kind: 'command', id: c.name, label: c.name, description: c.description.slice(0, 512) })) };
     }
     if (!commands?.execute) return unsupported();
     const { command_id: name, arguments: args } = body;
     if (typeof name !== 'string' || typeof args !== 'string' || !commands.list(agent).some(c => c.name === name)) return invalid();
     if (busy) throw new Rejection('session_busy');
-    const result = await commands.execute(agent, '/' + name + (args ? ' ' + args : ''), [], signal);
+    const line = '/' + name + (args ? ' ' + args : '');
+    // The attachment-aware runtime adds a slot before the cancellation signal.
+    const result = await (commands.execute.length === 3
+      ? commands.execute(agent, line, signal)
+      : commands.execute(agent, line, [], signal));
     if (!result) return invalid();
     return { ...receipt, state: result.result.kind === 'success' ? 'completed' : 'failed',
       command_id: name, text: result.result.text?.slice(0, 8192) };
@@ -129,9 +158,9 @@ export function directory(context: unknown, sessionId: string, events: Event[]) 
     if (busy) throw new Rejection('session_busy');
     if (!presets || !agent || !permissions()?.items.some(i => i.id === id && i.selectable))
       throw new Rejection('unsupported_semantics');
-    if (presets.set) presets.set(agent.session, id);
+    if (presets.set) await presets.set(agent.session, id);
     else if (presets.setPreset) await presets.setPreset({sessionId, preset:id});
-    if (presets.current(agent.session) !== id) throw new Rejection('outcome_unknown');
+    if (permissions()?.current !== id) throw new Rejection('outcome_unknown');
   }
   return {changes:changesFor, status, invoke, selectPreset};
 }

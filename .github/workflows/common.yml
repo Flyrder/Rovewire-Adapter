@@ -54,7 +54,7 @@ jobs:
       - name: Check distribution, updates and release compatibility
         if: matrix.node == '24.17.0'
         run: node --test --test-concurrency=1 scripts/*.test.mjs
-      - name: Rebuild adapters, compare frozen artifacts and verify updates with an ephemeral key
+      - name: Rebuild adapters and verify updates with an ephemeral key
         if: matrix.node == '24.17.0'
         run: |
           node scripts/build-adapter.mjs --all --platform windows --arch x64 --out dist
@@ -65,11 +65,9 @@ jobs:
           import { buildUpdates } from './scripts/build-updates.mjs';
           import { ids, json } from './scripts/validate-contracts.mjs';
           import { verifyIndex } from './scripts/verify-index.mjs';
-          const frozen = json('catalog.json');
           const built = json('dist/catalog.json');
           const plan = {};
           for (const id of ids) {
-            assert.deepEqual(built.adapters[id].artifacts, frozen.adapters[id].artifacts);
             plan[id] = { version: built.catalog_version, notes: 'CI verification for ' + id };
           }
           const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -92,3 +90,6 @@ jobs:
       - name: Check ZIP digest
         working-directory: dist
         run: sha256sum -c *.zip.sha256
+      - name: Compare every rebuilt artifact with the frozen catalog
+        if: matrix.node == '24.17.0'
+        run: node scripts/validate-contracts.mjs --catalog dist/catalog.json --compare-frozen

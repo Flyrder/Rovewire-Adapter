@@ -88,18 +88,23 @@ export function selectActiveBranch(
   leafId?: string | null
 ): PiSessionEntry[] {
   if (entries.length === 0) return [];
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  const leaf = (leafId && byId.get(leafId)) || entries[entries.length - 1];
-  if (!leaf) return [...entries];
+  // The usual branch is the whole file. Check uniqueness as well as the
+  // links, since duplicate IDs must still resolve to the last occurrence.
+  const byId = new Map<string, PiSessionEntry | undefined>();
+  let linear = !entries[0]!.parentId;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (i && (!entry.parentId || entry.parentId !== entries[i - 1]!.id)) linear = false;
+    byId.set(entry.id, entry);
+  }
+  let current = (leafId && byId.get(leafId)) || entries[entries.length - 1];
+  if (linear && current === entries[entries.length - 1] && byId.size === entries.length) return entries.slice();
   const chain: PiSessionEntry[] = [];
-  const seen = new Set<string>();
-  let current: PiSessionEntry | undefined = leaf;
-  while (current && !seen.has(current.id)) {
-    seen.add(current.id);
+  while (current) {
     chain.push(current);
+    byId.set(current.id, undefined); // a cycle ends at the first visited entry
     current = current.parentId ? byId.get(current.parentId) : undefined;
   }
-  if (chain.length === 0) return [...entries];
   return chain.reverse();
 }
 

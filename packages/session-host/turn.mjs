@@ -182,8 +182,13 @@ export class Turn {
       for (const block of textBlocks(id, text, kind)) parts.push({index, block});
     }
     const tools = baseline.blocks.filter(b => b.tool);
-    for (const block of tools)
+    for (const block of tools) {
+      if (!['completed','failed','cancelled','unknown'].includes(block.tool.status)) {
+        block.tool.phase = 'end';
+        block.tool.status = outcome === 'interrupted' ? 'cancelled' : 'unknown';
+      }
       parts.push({index:this.#tools.get(block.block_id)?.index ?? Number(block.order), block});
+    }
     parts.sort((a,b) => a.index - b.index);
     if (parts.length > 256 || tools.length !== this.#tools.size || tools.some(b => b.truncated))
       this.#truncated = true;

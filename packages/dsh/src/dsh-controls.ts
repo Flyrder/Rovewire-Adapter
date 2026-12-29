@@ -72,13 +72,21 @@ function head(binding: string, events: Event[]) {
   if (!last || last.seq !== events.length - 1) return undefined;
   return { kind: 'head', ref: alias(binding, 'head', last.seq, last.type), boundary: 'at-head', revision: '1' };
 }
+// DSH cancels a complete turn. Every stream within this turn is part of
+// the same public control target, scoped to the client's current binding.
+export function observedTurn(binding: string, events: Event[]) {
+  const start = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
+  if (start?.type !== 'turn/start' || !row(start.data)) return;
+  const turn = start.data.turn;
+  if (typeof turn !== 'number' || !Number.isSafeInteger(turn)) return;
+  return { turn, seq: start.seq, id: alias(binding, 'turn', start.seq, turn) };
+}
 function activeTurn(host: Services, x: LocalExchange, events: Event[]) {
   const agent = host.agents?.get(x.target.session_id);
   if (!host.sessionController.cancel || agent?.status !== 'running' ||
       agent.session.id !== x.target.session_id || typeof agent.session.snapshotEvents !== 'function') return;
-  const start = events.findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
-  if (start?.type !== 'turn/start' || !row(start.data) || !Number.isSafeInteger(start.data.turn)) return;
-  return { agent, turn: start.data.turn, id: alias(x.target.binding_id, 'turn', start.seq, start.data.turn) };
+  const active = observedTurn(x.target.binding_id, events);
+  return active && { agent, ...active };
 }
 async function retryId(host: Services, x: LocalExchange, events: Event[], signal: AbortSignal) {
   const projection = await host.sessionController.projections?.({ sessionId: x.target.session_id }, signal);

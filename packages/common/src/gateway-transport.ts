@@ -6,8 +6,7 @@ import {
   FrameDecoder,
   FrameReader,
   GATEWAY_CAPABILITIES,
-  GATEWAY_PROTOCOL,
-  GATEWAY_PROTOCOL_VERSIONS,
+  GATEWAY_OPTIONAL_CAPABILITIES,
   GatewayError,
   HELLO_FRAME_LIMIT,
   MAX_RPC_IN_FLIGHT,
@@ -18,12 +17,13 @@ import {
   decodeReply,
   encodeGatewayFrame,
   encodeHello,
-  encodeRequest,
   gatewayRequestBudgetMs,
+  hostSessionRevision,
   isGatewayError,
+  validR4Request,
 } from './gateway-wire.js';
 
-/** Default for non-session calls, in milliseconds. R3 budgets depend on the operation. */
+/** Default for non-session calls, in milliseconds. Session budgets depend on the operation. */
 export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 /** Default time allowed for spawn plus Hello, in milliseconds. */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -69,6 +69,8 @@ export interface GatewayTransportOptions {
   readonly identity?: string;
   /** Capabilities to require during the Hello. */
   readonly capabilities?: readonly string[];
+  /** Defaults to offering R4. An empty list explicitly requests the R3 baseline. */
+  readonly optionalCapabilities?: readonly string[];
   /** Override operation-specific defaults for all requests. A per-call timeout takes precedence. */
   readonly requestTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
@@ -88,6 +90,21 @@ export interface GatewayCallOptions {
   /** Bind a read to an existing Hello. A lost link must not trigger a launch. */
   readonly linkedSession?: GatewaySessionInfo;
 }
+
+type HostExchangeInput = {
+  request_id: string;
+  op: string;
+  target: Record<string, JsonValue>;
+  body: Record<string, JsonValue>;
+  requires?: string[];
+  if_match?: Record<string, JsonValue>;
+  extensions?: JsonValue[];
+  accept_loss?: JsonValue[];
+};
+
+type GatewayCall =
+  | ({ method: 'host_exchange' } & HostExchangeInput)
+  | { method: 'file_transfer'; op: string; body: Record<string, JsonValue> };
 
 /** Stable Iroh endpoints reported by the authenticated Gateway attachment. */
 export function dshSubmissionScope(session: { readonly identity?: string | undefined; readonly address?: string | undefined }): string | undefined {
@@ -797,33 +814,39 @@ export class GatewayTransport {
   }
 
   async transfer(op: string, body: Record<string, JsonValue>, scope?: string) {
-    const result = await this.#invoke('file_transfer', { op, body }, undefined, REPLY_FRAME_LIMIT, scope);
+    const result = await this.#invoke({ method: 'file_transfer', op, body }, undefined, scope);
     if (!isRecord(result)) throw new GatewayError('protocol_error', 'Malformed transfer response');
     return result;
   }
-  async hostExchange(input: {
-    request_id: string; op: string; target: Record<string, JsonValue>; body: Record<string, JsonValue>;
-    requires?: string[]; if_match?: Record<string, JsonValue>; extensions?: JsonValue[]; accept_loss?: JsonValue[];
-  }, options?: GatewayCallOptions): Promise<Record<string, JsonValue>> {
-    if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(input.request_id) ||
-        !isRecord(input.body) || !isRecord(input.target) || 'method' in input || 'revision' in input) {
-      throw new GatewayError('invalid_request', 'Malformed R3 request');
+  async hostExchange(input: HostExchangeInput, options?: GatewayCallOptions): Promise<Record<string, JsonValue>> {
+    // Snapshot before the first await. A caller can reuse a target or advance a
+    // cursor while Hello is pending, or while a reply is still in flight.
+    let fields: HostExchangeInput;
+    try {
+      fields = structuredClone(input);
+    } catch {
+      throw new GatewayError('invalid_request', 'Host request must be JSON');
     }
-    const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? gatewayRequestBudgetMs(input.op);
-    const value = await this.#invoke('host_exchange', { ...input, revision: 3 }, { ...options, timeoutMs });
-    if (!isRecord(value) || value.revision !== 3 || value.request_id !== input.request_id || value.op !== input.op ||
-        ('result' in value) === ('error' in value) || ('gaps' in value && !Array.isArray(value.gaps))) {
-      throw new GatewayError('protocol_error', 'Mismatched R3 response');
+    if (!isRecord(fields) || typeof fields.request_id !== 'string' ||
+        !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(fields.request_id) ||
+        typeof fields.op !== 'string' || !isRecord(fields.body) || !isRecord(fields.target) ||
+        'method' in fields || 'revision' in fields) {
+      throw new GatewayError('invalid_request', 'Malformed host request');
     }
+    // JavaScript callers may leave optional fields undefined. Match their wire representation.
+    const records: unknown[] = [fields, fields.body, fields.target, fields.if_match];
+    for (const record of records) {
+      if (!isRecord(record)) continue;
+      for (const key of Object.keys(record)) if (record[key] === undefined) delete record[key];
+    }
+    const timeoutMs = options?.timeoutMs ?? this.#options.requestTimeoutMs ?? gatewayRequestBudgetMs(fields.op);
+    const value = await this.#invoke({ method: 'host_exchange', ...fields }, { ...options, timeoutMs });
+    if (!isRecord(value)) throw new GatewayError('protocol_error', 'Invalid host response');
     if ('error' in value) {
       const err = value.error;
-      if (!isRecord(err) || typeof err.code !== 'string' || typeof err.message !== 'string' ||
-          typeof err.effect !== 'string' || typeof err.retryable !== 'boolean' || typeof err.stage !== 'string') {
-        throw new GatewayError('protocol_error', 'Invalid R3 error');
-      }
-      throw Object.assign(new Error(err.message), err);
+      if (!isRecord(err)) throw new GatewayError('protocol_error', 'Invalid host error');
+      throw Object.assign(new Error(String(err.message)), err);
     }
-    if (!isRecord(value.result)) throw new GatewayError('protocol_error', 'Invalid R3 result');
     return value as Record<string, JsonValue>;
   }
 
@@ -836,7 +859,10 @@ export class GatewayTransport {
       ? new OwnedExchange(this.#options, onLost)
       : new AttachedExchange(attach, onLost, this.#options.shutdownTimeoutMs);
     this.#endpoint = endpoint;
-    const required = this.#options.capabilities ?? GATEWAY_CAPABILITIES, optional: string[] = [];
+    const required = [...(this.#options.capabilities ?? GATEWAY_CAPABILITIES)];
+    const optional = this.#options.optionalCapabilities === undefined
+      ? GATEWAY_OPTIONAL_CAPABILITIES.filter(name => !required.includes(name))
+      : [...this.#options.optionalCapabilities];
     try {
       if (attach?.identity?.length === 0) {
         throw new GatewayError('ingress_rejected', 'attach.identity must be a non-empty identity');
@@ -852,12 +878,12 @@ export class GatewayTransport {
       });
       const ack = decodeHelloAck(helloText, required, optional);
       if (this.#endpoint !== endpoint) throw new GatewayError('disconnected', 'Gateway link was closed during Hello');
-      const session: GatewaySessionInfo = {
+      const session: GatewaySessionInfo = Object.freeze({
         revision: ack.revision,
-        capabilities: ack.capabilities,
+        capabilities: Object.freeze(ack.capabilities),
         identity: endpoint.identity ?? this.#options.identity,
         address: endpoint.address,
-      };
+      });
       this.#session = session;
       this.#state = 'ready';
       this.#diagnose(
@@ -902,12 +928,11 @@ export class GatewayTransport {
   }
 
   async #invoke(
-    method: string,
-    fields: Record<string, JsonValue>,
+    call: GatewayCall,
     options: GatewayCallOptions | undefined,
-    limit = REPLY_FRAME_LIMIT,
     submissionScope?: string,
   ): Promise<JsonValue> {
+    const { method } = call;
     submissionScope ??= options?.submissionScope;
     if (this.#closed) throw new GatewayError('closed', 'Gateway transport is closed');
     const max = this.#options.maxPendingCalls ?? MAX_RPC_IN_FLIGHT;
@@ -923,24 +948,28 @@ export class GatewayTransport {
       const session = options?.linkedSession ?? await this.connect(
         deadline === undefined ? options : { ...options, timeoutMs: remainingTime(deadline) },
       );
-      if (options?.linkedSession && session !== this.#session) {
-        throw new GatewayError('disconnected', 'Gateway link changed during a read', { method });
-      }
-      if (!session.capabilities.includes('host_session_v1_r3') || !['host_exchange','file_transfer'].includes(method)) {
-        throw new GatewayError('unsupported_capability', 'R3 is required', { method });
-      }
       const endpoint = this.#endpoint;
-      if (!endpoint || (submissionScope !== undefined && this.#session !== session)) {
-        throw new GatewayError('disconnected', 'Gateway link is not connected', { method });
+      if (!endpoint || session !== this.#session) {
+        throw new GatewayError('disconnected', 'Gateway link changed before dispatch', { method });
       }
       if (submissionScope !== undefined && submissionScope !== dshSubmissionScope(session)) {
         throw new GatewayError('invalid_request', 'The Gateway identities for this submission have changed', { method });
       }
-      const reply = await endpoint.exchange(encodeRequest(method, fields), limit, {
+      // Bind the request to this Hello exactly once. A lost or malformed reply must
+      // never cause a second submission, even if the next link selects another revision.
+      const request = call.method === 'host_exchange'
+        ? { ...call, revision: hostSessionRevision(session.capabilities) } : undefined;
+      if (request?.revision === 4 && !validR4Request(request)) {
+        throw new GatewayError('invalid_request', 'Invalid R4 host request', { method });
+      }
+      const reply = await endpoint.exchange(JSON.stringify(request ?? call), REPLY_FRAME_LIMIT, {
         timeoutMs: deadline === undefined ? timeoutMs : remainingTime(deadline),
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
-      return decodeReply(reply, method);
+      if (session !== this.#session) {
+        throw new GatewayError('disconnected', 'Gateway link changed during dispatch', { method });
+      }
+      return decodeReply(reply, method, request);
     } catch (error) {
       throw asGatewayError(error, method);
     } finally {

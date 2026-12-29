@@ -1,6 +1,64 @@
 import { toolArguments, toolOutput, alias, gap, record, row, usage, type Row } from '@rovewire-labs/common/session-exchange';
 
-export function projectDsh(scope: string, event: { seq: number; time?: number; type: string; data: unknown }, details = false): Row[] {
+type NativeEvent = { seq: number; time?: number; type: string; data: unknown };
+
+// Match observedTurn's control target. DSH sequence numbers index the
+// observation. Search only the current turn, including across a page cut.
+function turnStart(events: readonly NativeEvent[], end: NativeEvent, turn: unknown) {
+  for (let i=end.seq-1; i>=0 && events[i]; i--) {
+    const entry=events[i]!;
+    if (entry.type === 'turn/end') break;
+    if (entry.type === 'turn/start') return row(entry.data) && entry.data.turn === turn ? entry.seq : undefined;
+  }
+}
+
+// The session reader exposes an append-only log. Positions depend on the
+// native sequence, event identity and projection width, not tool output size.
+export function dshIdentity({seq, type, time, data}: NativeEvent) {
+  if (!row(data)) return [seq, type, time];
+  const message = row(data.message) ? data.message : data;
+  return [seq, type, time, message.id, message.toolCallId, data.turn, data.step,
+    data.callId, data.subCallId, data.commandId, data.jobId, data.compactionId];
+}
+
+// Count visible rows without constructing any text, tools, IDs or usage blocks.
+// The common reader checks this against the projector at every requested span.
+export function countDsh(event: NativeEvent): number {
+  const {type, data} = event;
+  if (!row(data)) return 0;
+  switch (type) {
+    case 'user/message': case 'assistant/message': {
+      const user = type === 'user/message';
+      const m = user ? data : data.message;
+      if (!row(m) || !row(m.source) || m.source.kind !== (user ? 'user' : 'model') ||
+          m.role !== (user ? 'user' : 'assistant') || typeof m.id !== 'string' || !Array.isArray(m.content)) return 0;
+      let n = 1 + Number(!user && row(m.usage ?? data.usage));
+      for (const part of m.content) {
+        if (row(part) && (part.type === 'text' && typeof part.text === 'string' ||
+            !user && (part.type === 'reasoning' || part.type === 'tool-call' && typeof part.id === 'string'))) continue;
+        n++;
+      }
+      return n;
+    }
+    case 'tool/call': return Number(typeof data.callId === 'string' && typeof data.name === 'string');
+    case 'tool/result': return Number(row(data.message) && typeof data.message.toolCallId === 'string');
+    case 'tool/ptc-dispatch-start': case 'tool/ptc-dispatch':
+      return Number(typeof data.subCallId === 'string' && typeof data.rootCallId === 'string' &&
+        typeof data.parentCallId === 'string');
+    case 'plan/mode': return Number(typeof data.active === 'boolean');
+    case 'team/mode': return Number(typeof data.enabled === 'boolean');
+    case 'compaction/start': case 'compaction/summary': case 'compaction/end': case 'compaction/prune':
+      return 1 + Number(row(data.usage));
+    case 'turn/start': case 'turn/end': case 'step/start': case 'step/end':
+    case 'workspace/changes': case 'session/title': case 'model/selection': case 'request/context':
+    case 'agent-preset/selected': case 'llm/retry': case 'llm/retry-started':
+    case 'command/run': case 'command/done': case 'job/registered': case 'job/settled':
+    case 'approval/asked': case 'approval/decided': return 1;
+    default: return 0;
+  }
+}
+
+export function projectDsh(scope: string, event: NativeEvent, details = false, events: readonly NativeEvent[] = []): Row[] {
   const { type, data, time } = event;
   if (!row(data)) return [];
   const key = alias(scope, event.seq, type);
@@ -65,9 +123,15 @@ export function projectDsh(scope: string, event: { seq: number; time?: number; t
     }
   } else if (['turn/start', 'turn/end', 'step/start', 'step/end'].includes(type)) {
     const name = type.startsWith('step') ? 'step' : 'native_turn';
-    const entity = ref(name, [data.turn, data.step]);
+    const start = type === 'turn/start' ? event.seq : type === 'turn/end' ? turnStart(events,event,data.turn) : undefined;
+    const entity = start !== undefined ? alias(scope,'turn',start,data.turn) : ref(name, [data.turn, data.step]);
+    const reason = row(data.reason) ? data.reason.kind : undefined;
+    const status = reason === 'completed' ? 'completed'
+      : reason === 'aborted' ? 'interrupted'
+      : reason === 'error' || reason === 'blocked' ? 'failed' : 'unknown';
     rows.push(record(key, 'projection.changed', entity, { key: name, revision: String(event.seq + 1),
-      freshness: 'cached', value: { id: entity, phase: type.endsWith('start') ? 'started' : 'ended' } }, time));
+      freshness: 'cached', value: { id: entity, phase: type.endsWith('start') ? 'started' : 'ended',
+        ...(type === 'turn/end' && {status}) } }, time));
   } else {
     const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? String(v) : undefined;
     const label = (v: unknown) => typeof v === 'string' && v.length <= 256 && !/[\u0000-\u001f]/.test(v) ? v : undefined;

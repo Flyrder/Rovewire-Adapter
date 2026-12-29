@@ -162,7 +162,7 @@ export class Host {
       const session = this.journal.session(binding.session, ws.root);
       const writer = this.writers.get(session.id);
       if (x.route?.import === true && ['history.page', 'sync.snapshot', 'sync.pull'].includes(op)) {
-        return this.journal.history(session, x.route);
+        return this.journal.history(session, x.route, op, body);
       }
       if (op === 'live.baseline') return writer?.window.baseline() ?? idle();
       if (op === 'live.pull') {

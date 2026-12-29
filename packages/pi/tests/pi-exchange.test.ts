@@ -1,6 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LiveWindow, projectPi } from '../src/pi-exchange.js';
+import { countPi, LiveWindow, projectPi } from '../src/pi-exchange.js';
+
+import { historyPage, page, type LocalExchange, type Row } from '@rovewire-labs/common/session-exchange';
+import type { PiSessionEntry } from '../src/types.js';
+
+test('indexed history preserves every record across standalone usage, hidden messages and tool boundaries',async()=>{
+  const source: PiSessionEntry[] = [
+    {id:'u',type:'usage',usage:{input:10,output:1}},
+    {id:'s',type:'message',message:{role:'system',content:'hidden'}},
+    {id:'a',type:'message',message:{role:'assistant',content:[{type:'text',text:'a'},
+      {type:'thinking',thinking:'summary'},{type:'toolCall',name:'read',id:'c'}]}},
+    {id:'r',type:'message',message:{role:'toolResult',toolCallId:'c',content:[{type:'image'}]}},
+    {id:'b',type:'branch_summary',usage:{}},
+    {id:'c',type:'compaction',usage:{}},
+    {id:'d',type:'usage'},
+    {id:'e',type:'message',message:{role:'assistant',content:'done',stopReason:'stop'}},
+  ];
+  const project=(entry:PiSessionEntry)=>projectPi('scope',entry,false);
+  const x:LocalExchange={method:'host_exchange',revision:3,op:'history.page',request_id:'page',
+    target:{session_id:'s',workspace_id:'w',binding_id:'scope'},route:{import:true,view_id:'view'},body:{}};
+  const all=page(x,source,project).records as Row[];
+  const route: Row={...x.route,native_window:4};
+  let before=all.length+1;
+  const actual: Row[]=[];
+  while(before>1){
+    const body=actual.length ? {limit:2,before:String(before),through:String(all.length),view_id:'view'} : {limit:2};
+    const current=await historyPage({...x,route,body},source,project,countPi);
+    const checkpoint=current.checkpoint as Row;
+    assert.equal(checkpoint.head,String(all.length));
+    assert.ok(Number(checkpoint.first)<before);
+    before=Number(checkpoint.first);
+    route.checkpoint=checkpoint;
+    actual.unshift(...current.records as Row[]);
+  }
+  assert.deepEqual(actual,all);
+});
+
+test('only confirmed assistant ends count as a terminal turn',()=>{
+  for (const [stopReason,status] of [['stop','completed'],['aborted','interrupted'],['error','failed'],
+    ['toolUse',undefined],['length',undefined],[undefined,undefined]] as const) {
+    const rows = projectPi('scope',{id:'a',type:'message',message:{
+      role:'assistant',content:'answer',...(stopReason && {stopReason})}},false);
+    assert.equal(countPi({id:'a',type:'message',message:{
+      role:'assistant',content:'answer',...(stopReason && {stopReason})}}),rows.length);
+    const terminal = rows.filter(item=>item.kind==='turn.changed');
+    assert.equal(terminal.length,status ? 1 : 0);
+    if(status)assert.equal((terminal[0]!.payload as {status:string}).status,status);
+  }
+});
 
 function source(allow = false) {
   const win = new LiveWindow();

@@ -256,7 +256,7 @@ jobs:
           set -euo pipefail
           node scripts/verify-index.mjs "$UPDATES_OUT/index.json" "$PUBKEY" "$UPDATES_OUT" "$FRESH_DIST"
 
-      - name: Generate English release notes, release manifest, and checksums
+      - name: Generate English and Simplified Chinese release notes, release manifest, and checksums
         id: notes
         shell: bash
         env:
@@ -322,5 +322,8 @@ jobs:
           node scripts/build-release-manifest.mjs verify \
             --manifest "$downloaded/release-manifest.json" --assets-dir "$downloaded"
           node scripts/verify-index.mjs "$downloaded/index.json" keys/adapter-index-public.pem "$downloaded"
+          gh release view "$tag" --json isDraft,tagName,targetCommitish,body > "$NOTES_DIR/draft.json"
+          node scripts/generate-release-notes.mjs --release-version "$RELEASE_VERSION" --out-dir "$NOTES_DIR" \
+            --verify-draft "$NOTES_DIR/draft.json" --commit "$(git rev-parse HEAD)" --changelog "$downloaded/CHANGELOG.md"
           gh release edit "$tag" --draft=false --latest
           echo "Open a sync PR from release/$tag to main." >> "$GITHUB_STEP_SUMMARY"

@@ -18,6 +18,32 @@ function accounting(key: string, native: Row, time: number, scope: string): Row 
 import { providerFailure } from '@rovewire-labs/common/session-exchange';
 export { providerFailure };
 
+// A standalone usage sample has both a metadata record and accounting,
+// just like the sample attached to a compaction or a branch summary.
+function metadataUsage(entry: PiSessionEntry) {
+  return (entry.type === 'compaction' || entry.type === 'branch_summary' || entry.type === 'usage')
+    && row(entry.usage) ? entry.usage : undefined;
+}
+
+export function countPi(entry: PiSessionEntry): number {
+  const m = entry.message;
+  if (entry.type !== 'message' || !m) {
+    return metadataUsage(entry) ? 2 : 1;
+  }
+  if (m.role === 'system') return 0;
+  if (m.role === 'assistant' && m.stopReason === 'error') return 2;
+  if (!['user', 'assistant', 'toolResult'].includes(m.role) || (m.role === 'toolResult' && !m.toolCallId)) return 1;
+  let n = 1;
+  if (Array.isArray(m.content)) {
+    for (const part of m.content) {
+      if (part.type !== 'thinking' && !(part.type === 'text' && typeof part.text === 'string')) n++;
+    }
+  }
+  if (m.role !== 'toolResult' && row((m as unknown as Row).usage)) n++;
+  if (m.role === 'assistant' && (m.stopReason === 'aborted' || m.stopReason === 'stop')) n++;
+  return n;
+}
+
 export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boolean, details = false): Row[] {
   const key = alias(scope, entry.id);
   const m = entry.message;
@@ -41,12 +67,14 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
             { tokens_before: String(entry.tokensBefore) } : {}),
           ...(typeof entry.summary === 'string' ? { summary_availability: 'restricted' } : {})
         })];
-        if (row(entry.usage)) result.push(accounting(key, entry.usage, time, 'model_call'));
+        const usage = metadataUsage(entry);
+        if (usage) result.push(accounting(key, usage, time, 'model_call'));
         return result;
       }
       case 'usage': {
-        if (!row(entry.usage)) return [gap(key, '/usage', 'unresolved')];
-        const sample = accounting(key, entry.usage, time, 'model_call');
+        const usage = metadataUsage(entry);
+        if (!usage) return [gap(key, '/usage', 'unresolved')];
+        const sample = accounting(key, usage, time, 'model_call');
         return [meta({ category: entry.kind === 'cache_warm' ? 'cache_warm' : 'other',
           model: { provider: entry.provider, model_id: entry.model }, usage_id: sample.entity_id }), sample];
       }
@@ -115,6 +143,10 @@ export function projectPi(scope: string, entry: PiSessionEntry, reasoning: boole
     rows.push(sample);
   }
   rows.push(record(key, 'message.committed', key, message, time));
+  if (m.role === 'assistant' && (m.stopReason === 'aborted' || m.stopReason === 'stop')) {
+    const status = m.stopReason === 'aborted' ? 'interrupted' : 'completed';
+    rows.push(record(alias(key,status),'turn.changed',key,{turn_id:key,status},time));
+  }
   return rows;
 }
 

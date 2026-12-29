@@ -1,7 +1,7 @@
 import { isAbsolute, toNamespacedPath } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { budgets } from './live-window.js';
-import { alias, record, Rejection, row, type Row } from './session-exchange.js';
+import { alias, nativeWindow, record, Rejection, row, type Row } from './session-exchange.js';
 
 export type Session = {
   id: string;
@@ -31,6 +31,7 @@ export function sqlitePath(file: string): string {
 // conversations outside this installation's own admitted turns.
 export class Journal {
   private readonly db: DatabaseSync;
+  private readonly legacyPage: StatementSync;
 
   constructor(file: string) {
     this.db = new DatabaseSync(sqlitePath(file));
@@ -50,6 +51,10 @@ export class Journal {
         );
         COMMIT;
       `);
+      // Node 22.14 can finalize a temporary statement during iteration.
+      // Keep the statement alive as long as this journal can serve a page.
+      this.legacyPage = this.db.prepare(`SELECT data FROM events WHERE session=? AND sequence>? AND sequence<=?
+        ORDER BY sequence LIMIT 256`);
       // An interrupted process may already have acted outside the journal.
       // Preserve its receipt and block further writes to that conversation.
       this.atomic(() => {
@@ -129,7 +134,27 @@ export class Journal {
   }
 
   // The Gateway converts this private append-only checkpoint to a peer-scoped view.
-  history(session: Session, route: Row) {
+  history(session: Session, route: Row, op = 'history.page', body: Row = {}) {
+    if (route.import === true && route.native_window === 4) {
+      // This journal is append-only. A session sequence is a single public
+      // record, so SQL can seek directly to either edge without OFFSET.
+      const db = this.db;
+      const boundary = (at:number) => {
+        const edge = at && db.prepare('SELECT data FROM events WHERE session=? AND sequence=?').get(session.id, at);
+        if (at && !edge) throw new Rejection('stale_cursor');
+        return {head:at, source:alias(session.id, at, edge && edge.data)};
+      };
+      return nativeWindow(route, op, body, session.sequence, boundary, function* (start, end, reverse) {
+        const order = reverse ? 'DESC' : 'ASC';
+        const query = db.prepare('SELECT sequence,data FROM events WHERE session=? AND sequence>? AND sequence<=? ORDER BY sequence ' + order);
+        let sequence = reverse ? end : start + 1;
+        for (const item of query.iterate(session.id, start, end)) {
+          if (item.sequence !== sequence) throw new Rejection('stale_cursor');
+          sequence += reverse ? -1 : 1;
+          yield JSON.parse(String(item.data));
+        }
+      });
+    }
     const prior = route.checkpoint;
     const anchor = (at: number, cut: number) => alias(session.id, route.view_id, at, cut);
     let after = 0;
@@ -144,8 +169,7 @@ export class Journal {
     }
     const records: Row[] = [];
     let bytes = 0;
-    const rows = this.db.prepare(`SELECT data FROM events WHERE session=? AND sequence>? AND sequence<=?
-      ORDER BY sequence LIMIT 256`).iterate(session.id, after, cut);
+    const rows = this.legacyPage.iterate(session.id, after, cut);
     for (const item of rows) {
       const data = String(item.data);
       bytes += Buffer.byteLength(data) + 1;

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { inspect, pack } from './archive.mjs';
@@ -41,6 +44,30 @@ test('all release manifests, discovery sources and catalog targets agree', () =>
     validateDiscovery(id, discovery(id));
   }
   validateCatalog(catalog(), frozenUrlOptions());
+});
+
+test('the frozen comparison lists all stale artifacts and keeps qualification review independent', t => {
+  clearVersionEnv(t);
+  const dir = mkdtempSync(join(tmpdir(), 'catalog-check-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'catalog.json');
+  const check = (...args) => execFileSync(process.execPath, [
+    join(root, 'scripts/validate-contracts.mjs'), '--compare-frozen', ...args,
+  ], { encoding: 'utf8', stdio: 'pipe' });
+  assert.throws(() => check(), /requires --catalog/);
+  const built = catalog();
+  built.adapters.pi.qualification = { status: 'unverified', supported_installations: [] };
+  const compare = () => {
+    writeFileSync(path, JSON.stringify(built));
+    return check('--catalog', path);
+  };
+  assert.match(compare(), /Verified 15/);
+  const [codex] = built.adapters.codex.artifacts;
+  codex.sha256 = (codex.sha256[0] === '0' ? '1' : '0') + codex.sha256.slice(1);
+  built.adapters.cursor.artifacts[0].size_bytes += 1;
+  assert.throws(compare, /artifacts differ from catalog\.json for codex, cursor\b/);
+  delete built.adapters.cursor;
+  assert.throws(compare, /catalog schema|Incomplete build catalog/);
 });
 
 test('public schemas and both release inventories agree with the ordered registry', () => {

@@ -62,6 +62,26 @@ async function controlledTurn(t, { mockTime = false } = {}) {
   return { controller, result, commands, offers, work, update, snapshot, exited: instance.exited };
 }
 
+test('ZCode replaces revoked fields and preserves omitted patches on the same tool row', () => {
+  const row={kind:'toolCall',turnId:'t',rowId:1,toolCallId:'a',toolName:'Edit',status:'running',
+    input:{filePath:'index.html'},output:{text:'preview'}};
+  const events=[], turn={sent:new Map(),id:'t'};
+  const push = x=>emitRows(turn,[x],e=>events.push(e));
+  push(row);
+  assert.equal(events.at(-1).input,'{"filePath":"index.html"}');
+  row.input={secret:'redact'};
+  row.output={text:''};
+  push(row);
+  assert.equal(events.at(-1).inputRestricted,true);
+  assert.equal(events.at(-1).output,'');
+  const {input,output,...sparse}=row;
+  push({...sparse,status:'error',error:{message:'locked'}});
+  assert.equal(events.at(-1).status,'failed');
+  assert.equal(events.at(-1).inputRestricted,true);
+  assert.equal(events.at(-1).output,'locked');
+  assert.ok(!JSON.stringify(events).includes('redact'));
+});
+
 test('list and resume a native workspace, retrieving earlier rows without emitting them live', limit, async t => {
   const { instance, events } = await driver(t, 'history');
   assert.equal(instance.capabilities.readOnlyReplay, true);

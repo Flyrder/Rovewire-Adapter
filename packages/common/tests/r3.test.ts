@@ -8,10 +8,42 @@ import { serve } from '@rovewire-labs/common/server';
 import { budgets, Windows, TurnWindow, tail } from '@rovewire-labs/common/live-window';
 import { validReply, validRequest, valid, manifest, reads } from '@rovewire-labs/common/manifest';
 import { registry, responses } from '@rovewire-labs/common/contract-data';
-import { exchange, respond, status } from '@rovewire-labs/common/session-exchange';
+
+test('restricted history and frames retain status but cannot return a writer snapshot',()=>{
+  const block={availability:'available',tool:{call_id:'a',name:'read',phase:'end',status:'failed',
+    arguments_state:'available',arguments:'input-data',output:'output-data'}};
+  const baseline={blocks:[block],records:[{payload:{blocks:[block]}},{payload:block}],frames:[{payload:block}]};
+  const restricted=toolView(baseline,false);
+  assert.doesNotMatch(JSON.stringify(restricted),/input-data|output-data/);
+  assert.equal(restricted.records[0]!.payload && restricted.blocks[0]!.tool.status,'failed');
+  assert.match(JSON.stringify(toolView(baseline,true)),/input-data/);
+});
+import { exchange, respond, status, page, toolArguments, toolOutput, toolDetailsAllowed, toolView, type LocalExchange } from '@rovewire-labs/common/session-exchange';
 
 type Native = Record<string, any>;
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+test('import exposes bounded tool fields only on a continuing writer binding', () => {
+  for (const [mode, writer] of [['read',true], ['continue',false], ['continue',true]] as const) {
+    const x = {route:{mode,import:true}, target:{binding_id:'test'}, body:{}} as unknown as LocalExchange;
+    const allowed = toolDetailsAllowed(x,writer);
+    assert.equal(allowed,mode === 'continue' && writer);
+    const events = [
+      {kind:'tool.changed',payload:{call_id:'abc',name:'edit',status:'running',...toolArguments({path:'index.html'},allowed)}},
+      {kind:'tool.result',payload:{call_id:'abc',status:'failed',...toolOutput([{type:'text',text:'edit failed'}],null,{code:'EIO'},allowed)}},
+      {kind:'tool.result',payload:{call_id:'def',status:'completed',...toolOutput([{type:'text',text:'password=redact'}],null,null,allowed)}},
+      {kind:'tool.changed',payload:{call_id:'xyz',...toolArguments(undefined,allowed)}},
+    ];
+    const {records} = page(x,events,e=>[{...e,entity_id:e.payload.call_id}]) as Native;
+    assert.equal(records[0].payload.tool.arguments,allowed ? '{"path":"index.html"}' : undefined);
+    assert.equal(records[1].payload.tool.output,allowed ? 'edit failed\nEIO' : undefined);
+    assert.equal(records[1].payload.tool.arguments_state,'not_recorded');
+    assert.equal(records[2].payload.availability,'restricted');
+    assert.equal(records[3].payload.tool.arguments_state,'not_recorded');
+    assert.ok(!JSON.stringify(records).includes('redact'));
+    for (const r of records) shape('Tool',r.payload.tool);
+  }
+});
+
 const fixtures = JSON.parse(readFileSync('../contract-fixtures.json', 'utf8'));
 function shape(k: string, v: unknown) {
   assert.ok(valid(responses.$defs[k], v, responses), k);

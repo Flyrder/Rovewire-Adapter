@@ -11,6 +11,21 @@ const turn = () => {
 };
 const text = value => ({ type:'content', content:{ type:'text', text:value } });
 
+test('approval before tool_call retains arguments and reports only the safe failure message', () => {
+  const {stream,events} = turn();
+  stream.approvalDetails({toolCallId:'edit',rawInput:{filePath:'a.txt'}});
+  stream.update({sessionUpdate:'tool_call',toolCallId:'edit',name:'Write',content:[text('preview')]});
+  assert.equal(events.at(-1).input,'{"filePath":"a.txt"}');
+  stream.update({sessionUpdate:'tool_call_update',toolCallId:'edit',status:'failed',error:{message:'file locked',metadata:'never'}});
+  assert.equal(events.at(-1).output,'file locked');
+  assert.equal(events.at(-1).input,'{"filePath":"a.txt"}');
+  stream.update({sessionUpdate:'tool_call',toolCallId:'edit',name:'Write',status:'failed',error:{message:'password=redact'}});
+  assert.equal(events.at(-1).output,'');
+  assert.ok(!JSON.stringify(events).includes('never'));
+  assert.ok(!JSON.stringify(events).includes('redact'));
+  assert.equal(events.at(-1).input,undefined);
+});
+
 function sessionTurn(t) {
   const journal = new Journal(':memory:');
   const session = { id:'session', root:process.cwd(), workspace:'project', title:'Test', sequence:0, active:'turn' };
