@@ -3,7 +3,9 @@ import { Rejection,sensitiveToolText,type Row } from './session-exchange.js';
 import { summary } from './manifest.js';
 
 const enc=(v:unknown)=>Buffer.byteLength(JSON.stringify(v));
-const detached=(s:string)=>Buffer.from(s).toString();
+// JSON string fragments can split a surrogate pair. A UTF-8 roundtrip
+// would irreversibly replace either half before the next delta arrives.
+const detached=(s:string)=>Buffer.from(s,'utf16le').toString('utf16le');
 const KiB=1024;
 export const budgets={block:64*KiB,tool:32*KiB,baseline:512*KiB,count:256,ring:1024*KiB,frames:1024,
   pending:512*KiB,queue:256*KiB,slots:8,total:18*1024*KiB};
@@ -30,7 +32,25 @@ export class TurnWindow {
   private readonly frames:{frame:Row;size:number}[]=[];
   private ringBytes=0;
   private blockBytes=0;
+  private readonly blockSizes=new Map<string,number>();
+  // Missing blocks affect the snapshot. A short replay ring only affects
+  // cursors older than its first frame, never a reader that kept up.
   private lost=false;
+  private readonly withdrawn=new Map<string,{args:boolean;output:boolean}>();
+  private discardFrames(){
+    this.frames.length=0;
+    this.ringBytes=0;
+  }
+  private restrict(id:string,args:boolean,output:boolean){
+    if(!id||Buffer.byteLength(id)>256)return;
+    const prior=this.withdrawn.get(id);
+    if((!args||prior?.args)&&(!output||prior?.output))return;
+    // Keep revocations after block eviction. If their separate budget is
+    // exhausted, invalidate the preview instead of forgetting a restriction.
+    if(!prior&&this.withdrawn.size>=budgets.count){this.close();return}
+    this.withdrawn.set(id,{args,output});
+    if(this.blocks.has(id)||this.lost)this.discardFrames();
+  }
   private ended=false;
   private readonly listeners=new Set<()=>void>();
   constructor(public attempt:string,public turn:string){}
@@ -44,15 +64,33 @@ export class TurnWindow {
   text(id:string,kind:'text'|'reasoning',value:string,append=true,hidden=false){
     if(this.ended)return;
     const prev=this.blocks.get(id);
+    hidden ||= this.withdrawn.has(id);
+    if(hidden){
+      this.restrict(id,true,true);
+      if(this.ended)return;
+    }
     const b:Row={block_id:id,kind,order:prev?.order??String(this.order++),revision:String(this.sequence+1),
       availability:hidden?'restricted':'available',truncated:false};
     if(!hidden){
+      // Account for an ordinary append without encoding the entire transcript
+      // twice per token. Recount on replacement, clipping or a split pair.
+      const size=this.blockSizes.get(id);
+      if(append&&prev?.kind===kind&&typeof prev.text==='string'&&!prev.truncated&&
+          size!==undefined&&value.length<=budgets.block&&!/^[\uDC00-\uDFFF]/.test(value)){
+        const bytes=size+enc(value)-2+String(b.revision).length-String(prev.revision).length;
+        if(bytes<=budgets.block){
+          const text=detached(value);
+          b.text=prev.text+text;
+          this.set(id,b,'content.delta',{block_id:id,kind,order:b.order,text},bytes);
+          return;
+        }
+      }
       const part=tail(value,budgets.block);
-      const full=(append?String(prev?.text??''):'')+part;
+      const full=(append&&prev?.kind===kind?String(prev.text??''):'')+part;
       b.text=tail(full,budgets.block-enc({...b,text:''})+2);
       b.truncated=part!==value||b.text!==full||(append&&prev?.truncated===true);
     }
-    const delta=append&&prev&&!hidden&&!b.truncated;
+    const delta=append&&prev?.kind===kind&&!hidden&&!b.truncated;
     this.set(id,b,delta?'content.delta':prev?'content.completed':'content.started',
       delta?{block_id:id,kind,order:b.order,text:value}:b);
   }
@@ -62,15 +100,15 @@ export class TurnWindow {
     const tool:Row={arguments_state:'not_recorded',...old?.tool as Row,call_id:id,name:tail(name||'restricted',256),phase,status};
     let truncated=phase!=='start'&&!old;
     const previous=old?.tool as Row|undefined;
-    const hideArgs=fields.arguments_state==='restricted'||previous?.arguments_state==='restricted';
+    const prior=this.withdrawn.get(id);
+    const hideArgs=fields.arguments_state==='restricted'||prior?.args===true;
     const output=fields.output_delta !== undefined && typeof fields.output_delta==='string'
       ? String(previous?.output??'')+fields.output_delta : fields.output;
-    const hideOutput=fields.output_state==='restricted'||old?.availability==='restricted'||
+    const hideOutput=fields.output_state==='restricted'||prior?.output===true||
       (typeof output==='string' && sensitiveToolText(output));
-    // No pull after a withdrawal may replay an older frame with that data.
-    if ((hideArgs && previous?.arguments!=null)||(hideOutput && previous?.output!=null)) {
-      this.frames.length=0;
-      this.ringBytes=0;
+    if(hideArgs||hideOutput){
+      this.restrict(id,hideArgs,hideOutput);
+      if(this.ended)return;
     }
     for(const field of ['arguments','output']){
       const value=field==='output'?output:fields[field];
@@ -93,32 +131,43 @@ export class TurnWindow {
     this.set(id,{block_id:id,kind:'tool_execution',order:old?.order??String(this.order++),tool,
       revision:String(this.sequence+1),availability:hideOutput?'restricted':'available',truncated},'tool.execution');
   }
-  private set(id:string,b:Row,kind:string,payload:Row=b){
-    if(!id||Buffer.byteLength(id)>256){this.lost=true;return}
-    if(b.truncated)this.lost=true;
-    const old=this.blocks.get(id);
-    if(old)this.blockBytes-=enc(old)+1;
+  private skip(){
+    // Advance the cut even for a dropped update. Readers waiting on the old
+    // cursor need a fresh baseline, and should not wait for another event.
+    this.lost=true;
+    this.sequence++;
+    this.discardFrames();
+    for(const notify of this.listeners)notify();
+  }
+  private set(id:string,b:Row,kind:string,payload:Row=b,size=enc(b)){
+    if(!id||Buffer.byteLength(id)>256)return this.skip();
+    let changedCut=b.truncated===true;
+    const old=this.blockSizes.get(id);
+    if(old!==undefined)this.blockBytes-=old+1;
     this.blocks.set(id,b);
-    this.blockBytes+=enc(b)+1;
+    this.blockSizes.set(id,size);
+    this.blockBytes+=size+1;
     while(this.blocks.size>256||this.blockBytes>448*KiB){
       const victim=[...this.blocks.values()].find(v=>(v.tool as Row)?.phase==='end'&&v!==b)
         ??[...this.blocks.values()].find(v=>!v.tool&&v!==b)??this.blocks.values().next().value!;
-      this.blocks.delete(String(victim.block_id));
-      this.blockBytes-=enc(victim)+1;
-      this.lost=true;
+      const key=String(victim.block_id);
+      this.blocks.delete(key);
+      this.blockBytes-=this.blockSizes.get(key)!+1;
+      this.blockSizes.delete(key);
+      changedCut=true;
     }
-    this.event(id,kind,payload);
+    this.lost ||= changedCut;
+    this.event(id,kind,payload,changedCut);
   }
-  event(id:string,kind:string,payload:Row){
+  event(id:string,kind:string,payload:Row,truncated=false){
     if(this.ended)return;
-    if(enc(payload)>128*KiB){this.lost=true;return}
+    if(!id||Buffer.byteLength(id)>256||enc(payload)>128*KiB)return this.skip();
     const index=String(++this.sequence);
     const frame={epoch:this.epoch,attempt_id:this.attempt,turn_id:this.turn,index,through_index:index,revision:index,
-      through_revision:index,kind,entity_id:id,payload,truncated:this.lost};
+      through_revision:index,kind,entity_id:id,payload,truncated};
     const size=enc(frame)+1;
     while(this.frames.length>=1024||this.ringBytes+size+2>budgets.ring){
       this.ringBytes-=this.frames.shift()!.size;
-      this.lost=true;
     }
     this.frames.push({frame,size});
     this.ringBytes+=size;
@@ -155,7 +204,7 @@ export class TurnWindow {
     return this.pull(body);
   }
   close(){
-    this.ended=true;this.frames.length=0;this.blocks.clear();this.ringBytes=this.blockBytes=0;
+    this.ended=true;this.discardFrames();this.blocks.clear();this.blockSizes.clear();this.withdrawn.clear();this.blockBytes=0;
     for(const notify of this.listeners)notify();
     this.listeners.clear();
   }
