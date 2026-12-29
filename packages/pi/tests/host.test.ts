@@ -115,6 +115,52 @@ async function openSession(
   return { sessionId: opened.session_id, cursor: opened.cursor };
 }
 
+test('only a Pi command with a newly confirmed native turn carries its completion identity',
+  {skip:needsPi}, async t => {
+    const env = await createTestEnvironment();
+    let turns = 0;
+    const factory = new FakeRuntimeFactory({
+      sessionId:env.sessionId, entries:writableSyntheticEntries(),
+      onPrompt(message, runtime) {
+        runtime.append(...turnEntries(++turns, message));
+        runtime.settle({type:'agent_settled',aborted:false});
+      },
+    });
+    const host = hostFor(env,factory);
+    t.after(async () => {
+      await host.close();
+      await rm(env.root,{recursive:true,force:true});
+    });
+    const {sessionId} = await openSession(host,env,'alice','continue');
+    await host.submit('alice',sessionId,'init-command','warmup',undefined);
+    const runtime = factory.lastRuntime!;
+    Object.assign(runtime,{commands:async () => [{name:'review'},{name:'settings'}]});
+    const invoke = async (command_id:string, request_id:string) => {
+      const response = await host.exchange('alice',{
+        method:'host_exchange',revision:3,op:'command.invoke',request_id,
+        target:{session_id:sessionId,binding_id:'bound'},route:{workspace_id:'ws-a',mode:'continue'},
+        if_match:{profile_epoch:host.capabilities().profile_epoch,head:'head'},
+        body:{command_id,arguments:''}
+      }) as {result?:{command_id:string;receipt:Record<string,unknown>};error?:{code:string}};
+      assert.equal(response.error,undefined);
+      assert.equal(response.result?.command_id,command_id);
+      return response.result!.receipt;
+    };
+    const id = randomUUID();
+    const receipt = await invoke('review',id);
+    assert.equal(receipt.state,'completed');
+    assert.equal(receipt.turn_id,id);
+    assert.equal(receipt.attempt_id,id);
+    assert.equal((await invoke('review',id)).turn_id,undefined);
+    const waits = t.mock.method(runtime,'waitForSettled');
+    Object.assign(runtime,{prompt:async () => ({disposition:'handled'})});
+    const instant = await invoke('settings',randomUUID());
+    assert.equal(instant.turn_id,undefined);
+    assert.equal(instant.attempt_id,undefined);
+    assert.equal(waits.mock.callCount(),0);
+    assert.equal(turns,2);
+  });
+
 test('a bound runtime paginates every registered command and detects a changed extension set',
   { skip: needsPi }, async (t) => {
     const env = await createTestEnvironment();

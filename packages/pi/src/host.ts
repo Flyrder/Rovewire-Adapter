@@ -172,6 +172,8 @@ export interface SubmitResult {
   events: ProjectedEvent[];
   gaps: string[];
   outcome?: AttemptOutcome;
+  /** Only set for an original command whose terminal correlation was committed. */
+  turn_id?: string;
 }
 
 export interface CancelResult {
@@ -870,7 +872,8 @@ export class PiHostService {
         if(!(await this.inputCandidates(peer,session,'command',name)).some(c=>c.id===name))throw new Rejection('grant_denied');
         const result=await this.submit(peer,session,x.request_id,('/'+name+' '+String(x.body.arguments)).trim(),undefined);
         if(result.state!=='completed')throw new Rejection('outcome_unknown');
-        return {receipt:receipt(x),command_id:name};
+        const ids = result.turn_id ? {turn_id:result.turn_id,attempt_id:result.attempt_id} : {};
+        return {receipt:receipt(x,'completed',ids),command_id:name};
       }
       if(x.op==='attempt.cancel'){
         if(!writable||!attempt||attempt!==x.body.attempt_id||attempt!==x.if_match?.turn_id)throw new Rejection('stale_revision');
@@ -1392,8 +1395,7 @@ export class PiHostService {
           }
         });
       }
-      const settledPromise = runtime.waitForSettled(80_000, settleBaseline);
-      settledPromise.catch(() => undefined);
+      const settleBy = performance.now() + 80_000;
       this.turns.begin(sessionId, attemptId, before.leafId ?? baselineEntryId ?? null);
       this.windows.beginTurn(sessionId,attemptId);
       promptAttempted = true;
@@ -1414,7 +1416,9 @@ export class PiHostService {
         await this.outbox.markTerminal(attemptId, state);
         return this.fromRecord(updated);
       }
-      const settled = await settledPromise;
+      // A handled extension has no agent_settled event. The runtime also
+      // replays a settlement after our baseline if it arrived during prompt.
+      const settled = await runtime.waitForSettled(Math.max(1, settleBy - performance.now()), settleBaseline);
 
       const after = await runtime.entries();
       const afterProjection = projectSession(selectActiveBranch(after.entries, after.leafId), {
@@ -1472,14 +1476,14 @@ export class PiHostService {
               );
       if (outcome === 'outcome_unknown') this.uncertain.add(runtime);
       const updated = await this.updateJournal(record, { state: mapOutcome(outcome), cursor });
-      if (final && !before.entries.some(entry => entry.id === final.id)) {
-        // Losing optional correlation must not change a committed result.
-        await this.turns.confirm(peer, sessionId, attemptId, branchAfter, final, updated.state).catch(() => {});
-      }
+      // Losing optional correlation must not change a committed result.
+      const confirmed = final && !before.entries.some(entry => entry.id === final.id) &&
+        await this.turns.confirm(peer, sessionId, attemptId, branchAfter, final, updated.state).catch(() => false);
       await this.outbox.markTerminal(attemptId, mapOutcome(outcome) as OutboxTerminal);
       return {
         task_id: updated.task_id as string,
         attempt_id: attemptId,
+        ...(command && confirmed && updated.state === 'completed' ? {turn_id:attemptId} : {}),
         state: updated.state,
         cursor,
         events: stripDetails(freshEvents),
@@ -1573,11 +1577,10 @@ export class PiHostService {
     }
     // The in-flight submit owns cleanup until it has reconciled the final
     // native entry. Releasing its slot here could admit a second turn first.
-    const settledPromise = runtime.waitForSettled(30_000, baseline);
-    settledPromise.catch(() => undefined);
+    const settleBy = performance.now() + 30_000;
     try {
       await runtime.abort();
-      const settled = await settledPromise;
+      const settled = await runtime.waitForSettled(Math.max(1, settleBy - performance.now()), baseline);
       if (settled.aborted !== true) {
         // The submit path owns natural completion. An unconfirmed abort
         // must not race it to an irreversible outcome_unknown journal entry.

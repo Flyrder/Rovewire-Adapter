@@ -74,7 +74,7 @@ export class TurnHistory {
     const status = state === 'cancelled' ? 'interrupted' : state;
     if (status !== 'completed' && status !== 'failed' && status !== 'interrupted') return;
     if (status === 'completed' && end.message?.stopReason !== 'stop') return;
-    await createJsonExclusive(this.path(peer, session, end), {attempt, status});
+    return createJsonExclusive(this.path(peer, session, end), {attempt, status});
   }
 
   async read(x: LocalExchange, entries: readonly PiSessionEntry[], reasoning: boolean,
