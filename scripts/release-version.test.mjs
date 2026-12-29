@@ -122,3 +122,16 @@ test('CLI writes github output and listRemoteTags parses ls-remote stdout', t =>
   };
   assert.deepEqual(listRemoteTags({ exec: fakeExec }), ['v1.2.3.4.5.6']);
 });
+
+test('CLI expands a date suffix using the current release configuration', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'configured-version-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tags = join(dir, 'tags.txt');
+  writeFileSync(tags, '');
+  const config = JSON.parse(readFileSync(join(root, 'release.config.json'), 'utf8'));
+  const result = JSON.parse(execFileSync(process.execPath, [
+    join(root, 'scripts/release-version.mjs'), '--tags-file', tags, '--override-adapter-version', '27.0101.2',
+  ], { encoding: 'utf8' }));
+  assert.equal(result.releaseVersion, config.base_version + '.27.0101.2');
+  assert.equal(result.adapterVersion, result.releaseVersion);
+});
