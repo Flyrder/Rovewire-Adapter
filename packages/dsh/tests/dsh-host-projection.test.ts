@@ -417,6 +417,41 @@ test('dynamic port and getter-backed DSH catalog filter both sessions and roots 
   deepStrictEqual(await list('b'),[0,0]);
 });
 
+test('DSH preserves the catalog title and current read scope when binding an archived session', async t => {
+  const host = await startHost([user(0)], [], undefined, true);
+  t.after(host.close);
+  let title = '回放 · 长会话';
+  Object.assign(host.ctx, {sessionController:{
+    list:async () => ({items:[{sessionId:'test',updatedAt:0,projections:{values:{title}}}]}),
+  }});
+  const target = {host_ref:'dsh:test'};
+  const exchange = (op:string, fields:object) => host.read(undefined, {
+    op:'host_exchange', exchange:{method:'host_exchange',op,revision:3,request_id:randomUUID(),...fields},
+  });
+  type Entry = {native_handle:string;title:string;read_only:boolean};
+  const first = async () => {
+    const res = await exchange('catalog.list',{target,body:{}}) as unknown as {body:{result:{sessions:Entry[]}}};
+    return res.body.result.sessions[0]!;
+  };
+  const row = await first();
+  equal(row.title,title);
+  equal(row.read_only,true);
+  const bind = (mode:string) => exchange('session.bind',{
+    target:{...target,workspace_id:'w'},body:{native_handle:row.native_handle,mode},
+    if_match:{profile_epoch:capabilities({hostRef:target.host_ref,port:0,tokenFile:''}).profile_epoch},
+  });
+  match(JSON.stringify(await bind('continue')),/grant_denied/);
+  title='更新过的标题';
+  const bound = await bind('read') as unknown as {body:{result:{session:Entry}}};
+  equal(bound.body.result.session.title,title);
+  equal(bound.body.result.session.read_only,true);
+  host.grants[0]!.write.push('b'.repeat(64));
+  equal((await first()).read_only,false);
+  const resumed = await bind('continue') as unknown as {body:{result:{session:Entry}}};
+  equal(resumed.body.result.session.title,title);
+  equal(resumed.body.result.session.read_only,false);
+});
+
 test('unknown granted folder is listed virtually and registered once on first authorized create',async t=>{
   const h=await startHost([],[],undefined,true);
   t.after(h.close);

@@ -463,6 +463,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           return key;
         };
         if(x.if_match&&x.if_match.profile_epoch!==caps.profile_epoch)throw new Rejection('stale_revision');
+        let bindingTitle = '';
         if(x.op.startsWith('catalog.')||x.op==='session.bind'){
           const c=await catalog(host,signal,mapped,identify);
           check();
@@ -471,14 +472,17 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             const v=c.sessions.find(v=>v.workspace_id===x.target.workspace_id&&alias(v.workspace_id,v.id)===x.body.native_handle);
             if(!v)throw new Rejection('grant_denied');
             x.target.session_id=v.id;
+            bindingTitle=v.title??'';
           }else{
             const sessions=c.sessions.filter(v=>v.workspace_id&&(!Array.isArray(x.body.workspace_ids)||x.body.workspace_ids.includes(v.workspace_id))
               &&(v.title??'').toLowerCase().includes(String(x.body.query??'').toLowerCase()));
             const start=Number(x.body.page??0),end=start+Math.min(64,Number(x.body.limit??50));
             if(!Number.isSafeInteger(start)||start<0||start>sessions.length)throw new Rejection('stale_cursor');
+            const writable = access && new Set(grants.filter(g => g.write.includes(peer)).map(g => g.workspace_id));
             // A readable grant is a valid launch target even before native registration.
             return {workspaces:access?access.map(g=>({workspace_id:g.workspace_id,label:g.workspace_id})):c.workspaces.map(v=>({workspace_id:v.id,label:v.title??v.id})),
-              sessions:sessions.slice(start,end).map(v=>entry(alias(v.workspace_id,v.id),v.workspace_id!,v.title??'',false,
+              sessions:sessions.slice(start,end).map(v=>entry(alias(v.workspace_id,v.id),v.workspace_id!,v.title??'',
+                writable !== undefined && !writable.has(v.workspace_id!),
                 v.running?'managed_active':'detached_idle')),has_more:end<sessions.length,...(end<sessions.length?{next:String(end)}:{})};
           }
         }
@@ -537,7 +541,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (controls.stop.signal.aborted) throw new Rejection('grant_denied');
           check();
           const head=String(observation.events.length);
-          if(x.op==='session.bind')return opened(controls.config,x,sessionId,'',String(x.body.mode),head);
+          if(x.op==='session.bind')return opened(controls.config,x,sessionId,bindingTitle,String(x.body.mode),head);
           if(x.if_match?.head!==undefined&&x.if_match.head!==head)throw new Rejection('stale_revision');
           if(x.op==='interaction.claim')return {receipt:receipt(x),...controls.dialogs.claim(peer,x)};
           if(x.op==='interaction.read')return {pending:controls.dialogs.read(peer,x)};
