@@ -151,6 +151,20 @@ function unanswered(events: readonly Event[], end: Event): string[] {
   return [];
 }
 
+// The shared window reader checks counter identity as well as event identity.
+// A fresh closure on each page would rebuild the entire immutable index.
+// Capture only the source for terminal counts, never grants or record bodies.
+const windowCounters = new WeakMap<readonly Event[], (event:Event) => number>();
+function windowCounter(events: readonly Event[]) {
+  let count = windowCounters.get(events);
+  if (!count) {
+    count = event => countDsh(event) +
+      (event.type === 'turn/end' ? unanswered(events, event).length : 0);
+    if (Object.isFrozen(events)) windowCounters.set(events, count);
+  }
+  return count;
+}
+
 // Cordis treats object keys in inject as required service names. Resolve optional services at use time.
 function services(host: Host): Services {
   const ctx = host as unknown as Services & { get?(name: string): unknown };
@@ -689,7 +703,7 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
                 }, event.time);
               });
               return closed.concat(rows);
-            }, event => countDsh(event) + unanswered(events, event).length, {identity:dshIdentity, signal});
+            }, windowCounter(events), {identity:dshIdentity, signal});
             check();
             if (controls.stop.signal.aborted || (grant?.valid && !grant.valid())) throw new Rejection('grant_denied');
             return window;

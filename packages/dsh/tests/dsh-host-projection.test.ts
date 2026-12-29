@@ -660,6 +660,34 @@ test('DSH model.list calls the catalog with the Cordis receiver it was read from
     [{provider_id:'local',model_id:'alpha',label:'Alpha',available:true,efforts:[]}]);
 });
 
+test('paging a frozen DSH observation does not scan distant events again', async t => {
+  const events = Array.from({length: 1024}, (_, i) => user(i));
+  let visits = 0;
+  const early = events[12]!;
+  Object.defineProperty(events, 12, {get() { visits++; return early; }});
+  Object.freeze(events);
+  const host = await startHost(events);
+  t.after(host.close);
+  type Page = {records: {key: string}[]; checkpoint: {head:string;first:string}};
+  const read = async (previous?: Page['checkpoint']) => {
+    const response = await host.read(undefined, {op:'host_exchange',exchange:{
+      method:'host_exchange',revision:3,request_id:randomUUID(),target:{session_id:'test',binding_id:'bound'},
+      op:'history.page',route:{workspace_id:'ws',mode:'continue',session:'test',
+        import:true,native_window:4,view_id:'v',checkpoint:previous},
+      body:previous ? {before:previous.first,through:previous.head,limit:50} : {limit:50},
+    }}) as unknown as {body:{result:Page}};
+    return response.body.result;
+  };
+  const tail = await read();
+  equal(tail.records.length, 50);
+  equal(visits > 0, true);
+  visits = 0;
+  const older = await read(tail.checkpoint);
+  equal(older.records.length, 50);
+  equal(Number(older.checkpoint.first) + 50, Number(tail.checkpoint.first));
+  equal(visits, 0);
+});
+
 test('turn/end closes only unanswered tools after the last published cursor', async t => {
   const events: FixtureEvent[] = [
     {seq:0,type:'turn/start',data:{turn:1}},
