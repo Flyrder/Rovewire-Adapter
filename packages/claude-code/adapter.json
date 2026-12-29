@@ -2,7 +2,7 @@
   "schema_version": 1,
   "agent_id": "claude-code",
   "adapter_id": "claude-code",
-  "version": "0.0.2.26.1229.1",
+  "version": "0.0.2.26.1229.2",
   "platform": "windows",
   "arch": "x64",
   "runtime": "node",
