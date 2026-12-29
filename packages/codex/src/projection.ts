@@ -31,6 +31,12 @@ export function project(item:Native,turn:string){
   }
   if(['commandExecution','fileChange','mcpToolCall','dynamicToolCall','webSearch','collabAgentToolCall'].includes(item.type)){
     const fields=tool(item,true);
+    // The native history also contains partial items. A missing end is
+    // common when the parent was interrupted before the tool replied.
+    if (['interrupted','cancelled','canceled'].includes(item.status)) fields.status='cancelled';
+    else if (item.success===false || item.status==='error') fields.status='failed';
+    else if (fields.status==='completed' && item.status!=='completed' && item.success!==true &&
+        item.exitCode!==0 && (item.type!=='webSearch' || item.status!=null)) fields.status='unknown';
     const hidden=(item.aggregatedOutput??item.output)!=null && fields.output==null;
     return [record(key,'tool.execution',id,{...base,...(hidden && {availability:'restricted'}),
       block_id:id,kind:'tool_execution',tool:fields})];

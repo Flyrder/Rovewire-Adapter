@@ -16,7 +16,7 @@ import { countDsh, dshIdentity, projectDsh } from './dsh-exchange.js';
 import { hostRpcBudgetMs } from '@rovewire-labs/common/gateway-wire';
 import {
   isWrite, exchange, historyPage as readHistoryPage, toolDetailsAllowed, commandPage, respond as replyR3, receipt, entry, status, alias,
-  Rejection, type Row, type LocalExchange,
+  Rejection, record, type Row, type LocalExchange,
 } from '@rovewire-labs/common/session-exchange';
 import { isRecord } from '@rovewire-labs/common/json';
 import { DshSubmissionStateError, DshSubmitJournal } from './dsh-submit-journal.js';
@@ -83,6 +83,73 @@ type Host = Context & {
 
 export const name = 'rovewire-dsh-host';
 export const inject = ['workspaceRegistry', 'sessionQuery', 'sessionController'];
+
+// A queue acknowledgement can arrive after a short turn has already
+// ended. Only its first user RPC can prove which turn was admitted.
+function admittedTurn(host: Host, session: string, binding: string, rpc: string) {
+  try {
+    const log = services(host).agents?.get(session)?.session;
+    if (log?.id !== session) return;
+    const from = Math.max(0, log.seq - 256);
+    let start: Event | undefined;
+    for (const event of log.snapshotEvents(from)) {
+      if (event.type === 'turn/start') start = event;
+      if (event.type === 'turn/end') start = undefined;
+      if (!start || event.type !== 'user/message' || !isRecord(event.data) || !isRecord(event.data.source)) continue;
+      const { kind, rpcId } = event.data.source;
+      if (kind !== 'user' && kind !== 'retry') continue;
+      if (kind === 'user' && rpcId === rpc) return observedTurn(binding, [start])?.id;
+      start = undefined;
+    }
+  } catch {
+    // An unavailable snapshot cannot change a successful admission.
+  }
+}
+
+// The controller can return to idle before the next state read. Retain
+// provenance for a short, fully observed turn without reviving its controls
+// or treating it as an active target during shutdown.
+function endedSource(origins: TurnOrigins, session: string, events: Event[]) {
+  const recent = events.slice(-256);
+  const index = recent.findLastIndex(e => e.type === 'turn/start' || e.type === 'turn/end');
+  const end = recent[index];
+  if (end?.type !== 'turn/end' || !isRecord(end.data) || !Number.isSafeInteger(end.data.turn)) return 'unknown';
+  recent.length = index;
+  const start = recent.findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
+  if (start?.type !== 'turn/start' || !isRecord(start.data) || start.data.turn !== end.data.turn) return 'unknown';
+  return origins.source(session, recent);
+}
+
+// Keep prior rows immutable across sync pulls. Close only calls with no
+// native result in this turn, immediately before its durable terminal.
+function unanswered(events: readonly Event[], end: Event): string[] {
+  if (end.type !== 'turn/end' || !isRecord(end.data)) return [];
+  const calls = new Set<string>();
+  const finished = new Set<string>();
+  for (let i = end.seq - 1; i >= 0; i--) {
+    const event = events[i];
+    if (!event || event.type === 'turn/end') break;
+    const data = event.data;
+    if (!isRecord(data)) continue;
+    if (event.type === 'turn/start') {
+      if (data.turn !== end.data.turn) break;
+      return [...calls].filter(id => !finished.has(id)).reverse();
+    }
+    if (event.type === 'tool/call' && typeof data.callId === 'string' && typeof data.name === 'string')
+      calls.add(data.callId);
+    if (event.type === 'tool/result' && isRecord(data.message) && typeof data.message.toolCallId === 'string')
+      finished.add(data.message.toolCallId);
+    if (typeof data.subCallId === 'string' && typeof data.rootCallId === 'string' && typeof data.parentCallId === 'string') {
+      if (event.type === 'tool/ptc-dispatch-start') calls.add(data.subCallId);
+      if (event.type === 'tool/ptc-dispatch') finished.add(data.subCallId);
+    }
+    if (event.type === 'assistant/message' && countDsh(event) && isRecord(data.message) && Array.isArray(data.message.content)) {
+      for (const part of data.message.content)
+        if (isRecord(part) && part.type === 'tool-call' && typeof part.id === 'string') calls.add(part.id);
+    }
+  }
+  return [];
+}
 
 // Cordis treats object keys in inject as required service names. Resolve optional services at use time.
 function services(host: Host): Services {
@@ -604,8 +671,21 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
           if (x.route?.import) {
             const details = toolDetailsAllowed(x, grant?.write.includes(peer) === true &&
               config.grants?.includes(grant) === true && (!grant.valid || grant.valid()));
-            const window = await readHistoryPage(x, observation.events, event =>
-              projectDsh(x.target.binding_id, event, details, observation.events), countDsh, {identity:dshIdentity, signal});
+            const scope = x.target.binding_id;
+            const events = observation.events;
+            const window = await readHistoryPage(x, events, event => {
+              const rows = projectDsh(scope, event, details, events);
+              if (event.type !== 'turn/end') return rows;
+              const reason = isRecord(event.data) && event.data.reason;
+              const status = isRecord(reason) && reason.kind === 'aborted' ? 'cancelled' : 'unknown';
+              const closed = unanswered(events, event).map(id => {
+                const key = alias(scope, 'unanswered', event.seq, id);
+                return record(key, 'tool.result', key, {
+                  result_id:key, call_id:alias(scope, 'call', id), status, availability:'not_recorded',
+                }, event.time);
+              });
+              return closed.concat(rows);
+            }, event => countDsh(event) + unanswered(events, event).length, {identity:dshIdentity, signal});
             check();
             if (controls.stop.signal.aborted || (grant?.valid && !grant.valid())) throw new Rejection('grant_denied');
             return window;
@@ -649,7 +729,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
             });
             if(accepted.accepted)config.track?.(sessionId);
             if (!accepted.accepted) throw new Rejection('unsupported_capability');
-            return {receipt:receipt(x,'queued',{client_message_id:x.body.client_message_id}),
+            const turn = mode === 'queue' && admittedTurn(host, sessionId, x.target.binding_id, promptId);
+            return {receipt:receipt(x,'queued',{client_message_id:x.body.client_message_id,...(turn && {turn_id:turn})}),
               ...(x.body.mode==='start'?{}:{placement:mode==='steer'?'next_step':'next_turn',persistence:'ephemeral'})};
           }
           if(x.op==='state.read'||x.op==='state.wait'){
@@ -672,7 +753,8 @@ async function dispatch(host: Host, peer: string, request: Record<string, unknow
               queue:{status:q.queue?'current':'unknown',queue_revision:q.queue_proof??'unknown',persistence:'ephemeral',
                 items:Array.isArray(q.queue)?q.queue.map(v=>({...v,truncated:false})):[],expired_queue:[]}},
               {can_cancel:write&&!!attempt,can_steer:write&&!!attempt,can_respond:write&&pending.length>0,
-              ...(attempt?{source:controls.origins.source(sessionId,observation.events),active_attempt_id:attempt,turn_id:attempt}:{})});
+              ...(attempt ? {source:controls.origins.source(sessionId,observation.events),active_attempt_id:attempt,turn_id:attempt}
+                : write && !current.running ? {source:endedSource(controls.origins,sessionId,observation.events)} : {})});
           }
           throw new Rejection('unsupported_capability');
         } finally { observation[Symbol.dispose](); }

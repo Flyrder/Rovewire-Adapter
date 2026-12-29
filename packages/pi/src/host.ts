@@ -16,7 +16,8 @@ import { providerFailure } from './pi-exchange.js';
 import { PiQueue } from './pi-queue.js';
 import { stat } from 'node:fs/promises';
 import { alias, commandPage, exchange, isWrite, historyPage, toolDetailsAllowed, respond, row, receipt, entry, status, Rejection } from '@rovewire-labs/common/session-exchange';
-import { countPi, projectPi } from './pi-exchange.js';
+import { countPi } from './pi-exchange.js';
+import { TurnHistory } from './turn-history.js';
 import { LiveWindows } from './live-windows.js';
 import { loadAttachments, withAttachmentContext, type AttachedFile } from './attachments.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -225,6 +226,7 @@ export class PiHostService {
   private liveSequence = 0;
   private readonly unsubscribers = new Map<string, () => void>();
   private readonly exitUnsubscribers = new Map<string, () => void>();
+  private readonly turns: TurnHistory;
   private readonly journal: RequestJournal;
   private readonly lease: SessionLease;
   private readonly outbox: Outbox;
@@ -292,6 +294,7 @@ export class PiHostService {
       }
       paths.add(normalized);
     }
+    this.turns = new TurnHistory(config.stateDir);
     this.journal = new RequestJournal(join(config.stateDir, 'requests'));
     this.lease = new SessionLease(join(config.stateDir, 'leases'));
     this.outbox = new Outbox(join(config.stateDir, 'outbox'));
@@ -871,7 +874,15 @@ export class PiHostService {
       }
       if(x.op==='attempt.cancel'){
         if(!writable||!attempt||attempt!==x.body.attempt_id||attempt!==x.if_match?.turn_id)throw new Rejection('stale_revision');
-        await this.cancel(peer,session,attempt,x.request_id);
+        // The cancel operation has its own receipt ID. Pi journals the
+        // original submit under the Gateway's attempt ID.
+        if (x.if_match?.attempt_id !== attempt) throw new Rejection('stale_revision');
+        try {
+          await this.cancel(peer,session,attempt,attempt);
+        } catch (error) {
+          if (error instanceof HostError && error.code === 'outcome_unknown') throw new Rejection('outcome_unknown');
+          throw error;
+        }
         return {receipt:receipt(x,'completed',{attempt_id:attempt,turn_id:attempt,evidence:{kind:'aborted_by_user',entity_id:attempt,
           attempt_id:attempt,turn_id:attempt,revision:x.request_id}})};
       }
@@ -1153,10 +1164,10 @@ export class PiHostService {
       }
       const details = toolDetailsAllowed(x, binding.write_peer === peer &&
         this.canContinue(peer, this.workspaceById(binding.workspace_id)));
-      const window = await historyPage(x, cached.entries, entry =>
-        projectPi(x.target.binding_id, entry, this.config.publishReasoning !== false, details), countPi);
+      const window = await this.turns.read(x, cached.entries, this.config.publishReasoning !== false,
+        details, writable ? peer : undefined);
       const space = this.workspaceById(binding.workspace_id);
-      if (!this.canRead(peer, space) || (details && !this.canContinue(peer, space))) throw new Rejection('grant_denied');
+      if (!this.canRead(peer, space) || ((details || writable) && !this.canContinue(peer, space))) throw new Rejection('grant_denied');
       return window;
     });
   }
@@ -1383,6 +1394,7 @@ export class PiHostService {
       }
       const settledPromise = runtime.waitForSettled(80_000, settleBaseline);
       settledPromise.catch(() => undefined);
+      this.turns.begin(sessionId, attemptId, before.leafId ?? baselineEntryId ?? null);
       this.windows.beginTurn(sessionId,attemptId);
       promptAttempted = true;
       const accepted = await runtime.prompt(
@@ -1460,6 +1472,10 @@ export class PiHostService {
               );
       if (outcome === 'outcome_unknown') this.uncertain.add(runtime);
       const updated = await this.updateJournal(record, { state: mapOutcome(outcome), cursor });
+      if (final && !before.entries.some(entry => entry.id === final.id)) {
+        // Losing optional correlation must not change a committed result.
+        await this.turns.confirm(peer, sessionId, attemptId, branchAfter, final, updated.state).catch(() => {});
+      }
       await this.outbox.markTerminal(attemptId, mapOutcome(outcome) as OutboxTerminal);
       return {
         task_id: updated.task_id as string,
@@ -1492,6 +1508,7 @@ export class PiHostService {
       }
       throw host;
     } finally {
+      this.turns.release(sessionId, attemptId);
       stopNotifications?.();
       if (this.activeAttempts.get(sessionId) === attemptId) {
         this.windows.delete(sessionId);
@@ -1554,16 +1571,16 @@ export class PiHostService {
     if (count !== baseline) {
       throw new HostError('conflict', 'the active run changed while checking cancellation');
     }
+    // The in-flight submit owns cleanup until it has reconciled the final
+    // native entry. Releasing its slot here could admit a second turn first.
     const settledPromise = runtime.waitForSettled(30_000, baseline);
     settledPromise.catch(() => undefined);
     try {
       await runtime.abort();
       const settled = await settledPromise;
       if (settled.aborted !== true) {
-        const updated = await this.updateJournal(record, { state: 'outcome_unknown' });
-        if (updated.state !== 'outcome_unknown') {
-          throw new HostError('conflict', 'the request settled before cancellation evidence arrived');
-        }
+        // The submit path owns natural completion. An unconfirmed abort
+        // must not race it to an irreversible outcome_unknown journal entry.
         throw new HostError('outcome_unknown', 'abort returned without aborted settlement evidence');
       }
       const updated = await this.updateJournal(record, { state: 'cancelled' });
@@ -1584,14 +1601,6 @@ export class PiHostService {
         throw new HostError('conflict', 'the request settled before abort evidence arrived');
       }
       throw new HostError('unsupported_capability', 'Pi abort evidence is unavailable');
-    } finally {
-      if (this.activeAttempts.get(sessionId) === attemptId) {
-        this.windows.delete(sessionId);
-        const currentRuntime=this.runtimes.get(sessionId);
-        if(currentRuntime)this.dialogs.get(currentRuntime)?.list("",undefined);
-        this.activeAttempts.delete(sessionId);
-        this.attemptSettleBaselines.delete(sessionId);
-      }
     }
   }
 

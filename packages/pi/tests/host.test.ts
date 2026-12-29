@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1680,3 +1680,93 @@ test('restoring a nested workspace keeps its writer under the authorized session
   assert.equal(factory.calls[0]!.workspace, env.workspace);
   assert.equal(factory.promptCount, 2);
 });
+
+for (const outcome of ['completed', 'interrupted', 'failed', 'natural'] as const) {
+  test('executor history matches the admitted attempt on ' + outcome, { skip: needsPi }, async t => {
+    const env = await createTestEnvironment();
+    const write = (entries: Parameters<typeof writeSessionFixture>[3]) =>
+      writeSessionFixture(env.sessionFile, env.sessionId, env.workspace, entries);
+    await write([]);
+    let signalStart!: (runtime: FakeRuntime) => void;
+    const started = new Promise<FakeRuntime>(resolve => { signalStart = resolve; });
+    const factory = new FakeRuntimeFactory({
+      sessionId: env.sessionId, entries: [],
+      onPrompt: (_, runtime) => signalStart(runtime),
+    });
+    let host = hostFor(env, factory);
+    t.after(async () => {
+      if (factory.lastRuntime && (await factory.lastRuntime.state()).is_streaming)
+        factory.lastRuntime.settle({type:'agent_settled',aborted:true});
+      await host.close();
+      await rm(env.root, { recursive: true, force: true });
+    });
+    const { sessionId } = await openSession(host, env, 'alice', 'continue');
+    const target = { session_id: sessionId, binding_id: 'binding' };
+    const route = { workspace_id: 'ws-a', mode: 'continue', view_id:'v', import:true, native_window:4 };
+    type Page = {records:{kind:string;attempt_id?:string;payload:{turn_id?:string;status?:string;
+      tool?:{call_id:string;status:string}}}[];checkpoint:{head:string}};
+    const history = async (prior?: Page['checkpoint'], mode = 'continue') => {
+      const reply = await host.exchange('alice', {
+        method:'host_exchange', revision:3, request_id:randomUUID(), target,
+        op:prior ? 'sync.pull' : 'history.page', route:{...route,mode,checkpoint:prior},
+        body:prior ? {view_id:'v',after:prior.head,limit:50} : {limit:50},
+      }) as {result:Page};
+      assert.ok(reply.result);
+      return reply.result;
+    };
+    const attempt = randomUUID();
+    const pending = host.submit('alice', sessionId, attempt, 'test', undefined);
+    const runtime = await Promise.race([started,pending.then(() => {throw Error('missing prompt');})]);
+    runtime.append(userEntry('u','test'),assistantEntry('proposal',[
+      {type:'toolCall',id:'call',name:'read',arguments:{}}
+    ],'toolUse'));
+    await write((await runtime.entries()).entries);
+    const first = await history();
+    const proposal = first.records.find(r => r.kind === 'tool.changed')!.payload.tool!;
+    assert.equal(proposal.status, 'proposed');
+    assert.equal(first.records.some(r => r.kind === 'turn.changed'), false);
+    const aborted = outcome === 'interrupted';
+    const failed = outcome === 'failed';
+    if (!aborted && !failed) runtime.append(toolResultEntry('result','call','read','done'));
+    runtime.append(assistantEntry('end','answer',aborted ? 'aborted' : failed ? 'error' : 'stop'));
+    await write((await runtime.entries()).entries);
+    const early = await history(first.checkpoint);
+    assert.equal(early.records.some(r => r.kind === 'turn.changed'), false);
+    const settle = () => runtime.settle({type:'agent_settled',aborted});
+    if (aborted || outcome === 'natural') {
+      const request = randomUUID();
+      let called = false;
+      runtime.abort = async () => { called = true; settle(); };
+      const reply = await host.exchange('alice', {
+        method:'host_exchange',revision:3,op:'attempt.cancel',request_id:request,target,
+        route:{workspace_id:'ws-a',mode:'continue'},body:{attempt_id:attempt},
+        if_match:{profile_epoch:host.capabilities().profile_epoch,attempt_id:attempt,turn_id:attempt},
+      }) as {result?:{receipt:{receipt_id:string;state:string;attempt_id:string}};error?:{effect:string}};
+      if (!called) settle();
+      assert.ok(called);
+      if (aborted) {
+        assert.equal(reply.result?.receipt.receipt_id,request);
+        assert.equal(reply.result?.receipt.attempt_id,attempt);
+        assert.equal(reply.result?.receipt.state,'completed');
+      } else assert.equal(reply.error?.effect,'unknown');
+    } else settle();
+    const result = await pending;
+    assert.equal(result.state, aborted ? 'cancelled' : failed ? 'failed' : 'completed');
+    const delta = await history(early.checkpoint);
+    const last = delta.records.at(-1)!;
+    assert.equal(last.kind,'turn.changed');
+    assert.equal(last.payload.status,aborted ? 'interrupted' : failed ? 'failed' : 'completed');
+    assert.equal(last.payload.turn_id,attempt);
+    assert.equal(last.attempt_id,attempt);
+    const finalTools = [...early.records,...delta.records].filter(r=>r.kind==='tool.result');
+    assert.equal(finalTools.length,1);
+    assert.equal(finalTools[0]!.payload.tool?.call_id,proposal.call_id);
+    assert.equal(finalTools[0]!.payload.tool?.status,aborted ? 'cancelled' : failed ? 'unknown' : 'completed');
+    assert.equal(JSON.stringify(await history(undefined,'read')).includes(attempt),false);
+    if (outcome === 'completed') {
+      await host.close();
+      host = hostFor(env, factory);
+      assert.deepEqual((await history()).records.at(-1),last);
+    }
+  });
+}

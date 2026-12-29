@@ -62,3 +62,23 @@ test('the public summary is stable across deltas, completion and history',()=>{
   }
   assert.equal(tool({id:'tool',type:'mcpToolCall',output:{text:'ok'}},true).output,'{"text":"ok"}');
 });
+
+test('a partial history item cannot imply success after an interruption or failure',async()=>{
+  const data=['interrupted','failed'].map((status,i)=>({id:String(i),status,itemsView:'full',
+    items:[{type:'commandExecution',id:'cmd'+i,status:'inProgress',command:'read'}]}));
+  const items=await history({call:async()=>({data})},'thread');
+  const page=await importPage({method:'host_exchange',revision:3,op:'history.page',request_id:'page',
+    target:{binding_id:'b',session_id:'s',workspace_id:'w'},
+    route:{import:true,view_id:'v',native_window:4},body:{limit:50}},items);
+  const rows=JSON.parse(JSON.stringify(page)).records;
+  assert.deepEqual(rows.map((r:{payload:{tool?:{status:string};status?:string}})=>
+    r.payload.tool?.status??r.payload.status),['unknown','interrupted','unknown','failed']);
+  for(const [item,status] of [
+    [{status:'declined'},'cancelled'],[{status:'completed',exitCode:1},'failed'],
+    [{type:'webSearch',status:'inProgress'},'unknown'],[{type:'webSearch'},'completed'],
+    [{status:'completed',exitCode:0},'completed'],[{success:false},'failed'],
+  ] as const){
+    const row=JSON.parse(JSON.stringify(project({type:'commandExecution',id:'cmd',...item},'turn')[0]));
+    assert.equal(row.payload.tool.status,status);
+  }
+});

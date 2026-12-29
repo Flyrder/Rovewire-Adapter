@@ -624,3 +624,91 @@ test('DSH model.list calls the catalog with the Cordis receiver it was read from
   deepStrictEqual((reply.body as unknown as {result:{models:unknown[]}}).result.models,
     [{provider_id:'local',model_id:'alpha',label:'Alpha',available:true,efforts:[]}]);
 });
+
+test('turn/end closes only unanswered tools after the last published cursor', async t => {
+  const events: FixtureEvent[] = [
+    {seq:0,type:'turn/start',data:{turn:1}},
+    {seq:1,type:'tool/call',data:{callId:'done',name:'read'}},
+    {seq:2,type:'tool/result',data:{message:{id:'result',toolCallId:'done',content:[]}}},
+    {seq:3,type:'tool/call',data:{callId:'open',name:'write'}},
+    {seq:4,type:'tool/ptc-dispatch-start',data:{rootCallId:'open',parentCallId:'open',subCallId:'child'}},
+  ];
+  const host = await startHost(events);
+  t.after(host.close);
+  type Page = {records:{kind:string;payload:{turn_id?:string;status?:string;tool?:{status:string;call_id:string}}}[];
+    checkpoint:{head:string}};
+  const read = async (previous?: Page['checkpoint']) => {
+    const response = await host.read(undefined,{op:'host_exchange',exchange:{
+      method:'host_exchange',revision:3,request_id:randomUUID(),target:{session_id:'test',binding_id:'bound'},
+      op:previous ? 'sync.pull' : 'history.page',route:{workspace_id:'ws',mode:'continue',session:'test',
+        import:true,native_window:4,view_id:'v',checkpoint:previous},
+      body:previous ? {view_id:'v',after:previous.head,limit:50} : {limit:50},
+    }}) as unknown as {body:{result:Page}};
+    return response.body.result;
+  };
+  const start = await read();
+  const open = start.records.slice(-2).map(v=>v.payload.tool!.call_id);
+  events.push({seq:5,type:'assistant/message',data:{message:{role:'assistant',id:'hidden',
+    source:{kind:'internal'},content:[{type:'tool-call',id:'hidden-call'}]}}});
+  events.push({seq:6,type:'turn/end',data:{turn:1,reason:{kind:'aborted',reason:{kind:'user'}}}});
+  const end = await read(start.checkpoint);
+  deepStrictEqual(end.records.map(r=>r.kind),['tool.result','tool.result','turn.changed']);
+  deepStrictEqual(end.records.slice(0,2).map(r=>r.payload.tool!.call_id),open);
+  deepStrictEqual(end.records.slice(0,2).map(r=>r.payload.tool!.status),['cancelled','cancelled']);
+  equal(end.records.at(-1)?.payload.status,'interrupted');
+  equal(end.records.at(-1)?.payload.turn_id,start.records[0]?.payload.turn_id);
+  deepStrictEqual((await read()).records,[...start.records,...end.records]);
+  deepStrictEqual((await read(end.checkpoint)).records,[]);
+});
+
+test('a queued receipt links a fast turn only through its first native user RPC', async t => {
+  const events: FixtureEvent[] = [];
+  const h = await startHost(events);
+  t.after(h.close);
+  const ctx = h.ctx as unknown as {
+    get(name:string):unknown;
+    sessionController:{prompt(input:{requestId:string}):Promise<{accepted:boolean}>};
+  };
+  const session = {id:'test',get seq(){return events.length},snapshotEvents:(i:number)=>events.slice(i)};
+  ctx.get = name => name === 'agents' ? new Map([['test',{session,status:'idle'}]]) : undefined;
+  for (const own of [true,false]) {
+    ctx.sessionController.prompt = async ({requestId}) => {
+      const seq = events.length;
+      const input = (i:number,rpcId:string) => ({seq:i,type:'user/message',data:{
+        id:'user-'+i,role:'user',content:[],source:{kind:'user',rpcId},
+      }});
+      events.push({seq,type:'turn/start',data:{turn:1}},input(seq+1,own ? requestId : 'other'));
+      if (!own) events.push(input(seq+2,requestId));
+      events.push({seq:events.length,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+      return {accepted:true};
+    };
+    const call = async (op:string,body:object) => {
+      const reply = await h.read(undefined,{op:'host_exchange',exchange:{
+        method:'host_exchange',revision:3,request_id:randomUUID(),op,body,
+        target:{session_id:'test',binding_id:'bound'},
+        route:{workspace_id:'ws',session:'test',mode:'continue',view_id:'v',
+          ...(op==='history.page' && {import:true,native_window:4})},
+        ...(op==='message.submit' && {if_match:{profile_epoch:capabilities().profile_epoch,head:String(events.length)}}),
+      }});
+      equal(reply.status,'ok');
+      equal('result' in reply.body,true);
+      if (op==='message.submit') equal(validReply(reply.body),true);
+      return (reply.body as unknown as {result:{
+        receipt:{turn_id?:string;state:string};records:{payload:{turn_id?:string}}[];
+        controls:{source:string;turn_id?:string;active_attempt_id?:string;can_cancel:boolean};
+      }}).result;
+    };
+    const {receipt} = await call('message.submit',{mode:'start',client_message_id:'echo',
+      content:[{id:'text',type:'text',text:'fixture'}]});
+    equal(receipt.state,'queued');
+    const {records} = await call('history.page',{limit:50});
+    const terminal = records.at(-1)!.payload.turn_id;
+    equal(typeof terminal,'string');
+    equal(receipt.turn_id,own ? terminal : undefined);
+    const {controls} = await call('state.read',{});
+    equal(controls.source,own ? 'panel' : 'native');
+    equal(controls.can_cancel,false);
+    equal(controls.turn_id,undefined);
+    equal(controls.active_attempt_id,undefined);
+  }
+});
