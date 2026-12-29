@@ -68,3 +68,42 @@ test('cancel and cursor loops stop both native scans without returning a partial
     await assert.rejects(()=>run({call:async()=>({data:[],nextCursor:'loop'})},'thread'),/catalog_inconsistent/);
   }
 });
+
+test('a changed pinned prefix stops at the last required native RPC, after a long turn',async()=>{
+  const items=Array.from({length:513},(_,i)=>({id:'m'+i,type:'agentMessage',text:'item '+i}));
+  let appended=false,reads=0;
+  const reader:ReadApi={async call(method,{cursor}){
+    assert.equal(method,'thread/turns/list');
+    reads++;
+    const turn={id:'old',itemsView:'full',items};
+    return cursor?{data:[{id:'new',itemsView:'full',items:[items[0]]}]}:
+      {data:[turn],nextCursor:appended?'more':null};
+  }};
+  const original=await readWindow(x,reader,'thread');
+  const pinned={...x,route:{...x.route,checkpoint:original.checkpoint},body:{before:'260',through:'513',limit:5}};
+  appended=true;
+  const full=await history(reader,'thread');
+  assert.deepEqual(await readWindow(pinned,reader,'thread'),await importPage(pinned,full));
+  assert.equal((await observeHead(reader,'thread')).head,alias(full));
+  reads=0;
+  items[256]!.text='edit 256';
+  await assert.rejects(readWindow(pinned,reader,'thread'),/stale_cursor/);
+  assert.equal(reads,1);
+  items.length=21;
+  appended=false;
+  await assert.rejects(readWindow(pinned,reader,'thread'),/stale_cursor/);
+});
+
+test('a pinned Codex page can split an expanded failure next to a long native turn',async()=>{
+  const items=Array.from({length:255},(_,i)=>({id:String(i),type:'agentMessage',text:String(i)}));
+  const reader:ReadApi={async call(){
+    return {data:[{id:'turn',itemsView:'full',items,status:'failed',error:{message:'upstream timeout'}},
+      {id:'next',itemsView:'full',items:[items[0],items[1]]}]};
+  }};
+  const all=await history(reader,'thread');
+  const prior=await readWindow(x,reader,'thread');
+  for(const before of ['256','257','258','259']){
+    const req={...x,body:{through:'259',before,limit:1},route:{...x.route,checkpoint:prior.checkpoint}};
+    assert.deepEqual(await readWindow(req,reader,'thread'),await importPage(req,all));
+  }
+});

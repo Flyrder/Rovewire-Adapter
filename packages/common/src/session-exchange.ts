@@ -108,19 +108,32 @@ export async function respond(x:LocalExchange,run:()=>object|Promise<object>){
 // records, not native entries: entries may be hidden or expand to many rows.
 interface Boundary { head: number; source: string }
 type ReadRows = (start: number, end: number, reverse: boolean) => Iterable<Row>;
+
+function requireWindow(route: Row | undefined, op: string): asserts route is Row {
+  if (route?.import !== true || route.native_window !== 4 || typeof route.view_id !== 'string' ||
+      !['history.page', 'sync.pull', 'sync.snapshot'].includes(op)) throw new Rejection('invalid_request');
+}
+
+function windowSource(route: Row, edge: Boundary) {
+  return alias(route.view_id, route.session, edge.source);
+}
+
+function verifyBoundary(route: Row, edge: Boundary) {
+  const prior = route.checkpoint;
+  if (!row(prior) || prior.source !== windowSource(route, edge) || prior.head !== String(edge.head))
+    throw new Rejection('stale_cursor');
+}
+
 export function nativeWindow(route: Row, op: string, body: Row, extent: number,
     boundary: (at: number) => Boundary, read: ReadRows) {
   const prior = route.checkpoint;
-  if (route.import !== true || route.native_window !== 4 || typeof route.view_id !== 'string' ||
-      !['history.page', 'sync.pull', 'sync.snapshot'].includes(op)) throw new Rejection('invalid_request');
+  requireWindow(route, op);
   const current = boundary(extent);
-  const source = (edge: Boundary) => alias(route.view_id, route.session, edge.source);
   if (prior != null) {
     if (!row(prior) || prior.window_revision !== 4) throw new Rejection('stale_cursor');
     const at = Number(prior.extent);
     if (!Number.isSafeInteger(at) || at < 0 || at > extent) throw new Rejection('stale_cursor');
-    const old = at === extent ? current : boundary(at);
-    if (source(old) !== prior.source || String(old.head) !== prior.head) throw new Rejection('stale_cursor');
+    verifyBoundary(route, at === extent ? current : boundary(at));
   }
   const {reverse, limit, until, after, start, end} = windowRange(route, op, body, current.head);
   const records: Row[] = [];
@@ -141,7 +154,7 @@ export function nativeWindow(route: Row, op: string, body: Row, extent: number,
   if (reverse) records.reverse();
   const first = reverse ? end - records.length + 1 : start + 1;
   return { records, checkpoint: { window_revision: 4, first: String(first), head: String(current.head),
-    extent: String(extent), source: source(current) }, has_more: records.length < until - after };
+    extent: String(extent), source: windowSource(route, current) }, has_more: records.length < until - after };
 }
 
 function windowRange(route: Row, op: string, body: Row, head: number) {
@@ -189,11 +202,16 @@ function* projectSpans<T>(spans: Span<T>[], project:(item:T)=>Row[],
 // check. Discard RPC pages as they arrive, retaining only the requested
 // native span. Use the same checkpoint and row budget as historyPage.
 export async function streamHistoryPage<T>(x: LocalExchange, batches: AsyncIterable<readonly T[]>,
-    project: (item:T)=>Row[], count: (item:T)=>number, signal?:AbortSignal) {
+    project: (item:T)=>Row[], count: (item:T)=>number, signal?:AbortSignal, minimumRowsPerItem:0|1 = 0) {
   const route = x.route;
-  if (route?.import !== true || route.native_window !== 4) throw new Rejection('invalid_request');
-  const prior = row(route.checkpoint) ? Number(route.checkpoint.extent) : -1;
-  const {reverse, after, end, limit} = windowRange(route, x.op, x.body, Number.MAX_SAFE_INTEGER);
+  requireWindow(route, x.op);
+  const checkpoint = row(route.checkpoint) ? route.checkpoint : undefined;
+  const prior = checkpoint ? Number(checkpoint.extent) : -1;
+  const {reverse, start, after, end, limit} = windowRange(route, x.op, x.body, Number.MAX_SAFE_INTEGER);
+  // A pinned cut already determines the exact start. An open tail can only
+  // extend a valid checkpoint. Older items still participate in the digest.
+  const tail = reverse && x.body.before == null && x.body.through == null && x.body.page == null;
+  const previousHead = Number(checkpoint?.head ?? 0);
   const hash = createHash('sha256');
   const spans: (Span<T> & {bytes:number})[] = [];
   let first: T | undefined, last: T | undefined, prefix: Boundary | undefined;
@@ -202,25 +220,35 @@ export async function streamHistoryPage<T>(x: LocalExchange, batches: AsyncItera
     extent ? first : null, extent ? last : null)});
   let deadline = performance.now() + 8;
   signal?.throwIfAborted();
+  if (prior === 0) {
+    prefix = edge();
+    verifyBoundary(route, prefix);
+  }
   for await (const batch of batches) {
     signal?.throwIfAborted();
+    const minimumHead = Math.max(previousHead, head + minimumRowsPerItem * batch.length);
+    const skip = tail ? Math.max(after, minimumHead - limit) : start;
     for (const item of batch) {
-      if (extent === prior) prefix = edge();
       if (!extent) first = item;
       last = item;
       extent++;
       const offset = head;
       const size = count(item);
+      if (size < minimumRowsPerItem) throw new Rejection('adaptation_incomplete');
       const encoded = JSON.stringify([size, item]);
       hash.update(encoded);
       head += size;
-      if (size && head > after && offset < end) {
+      // Do not fetch the suffix after detecting a rewritten prefix.
+      if (extent === prior) {
+        prefix = edge();
+        verifyBoundary(route, prefix);
+      }
+      if (size && head > skip && offset < end) {
         const length = Buffer.byteLength(encoded);
         spans.push({offset, size, item, bytes:length});
         bytes += length;
-        // Before the head is known, a reverse request follows the tail.
-        const start = reverse ? Math.max(after, Math.min(end, head) - limit) : after;
-        while (spans.length && spans[0]!.offset + spans[0]!.size <= start) bytes -= spans.shift()!.bytes;
+        const earliest = tail ? Math.max(skip, head - limit) : start;
+        while (spans.length && spans[0]!.offset + spans[0]!.size <= earliest) bytes -= spans.shift()!.bytes;
         // Preserve the nearest edge under pressure. If the byte budget
         // needs a discarded entry, fail the page instead of splicing a gap.
         while (bytes > 24 * 1024 * 1024) bytes -= (reverse ? spans.shift()! : spans.pop()!).bytes;
@@ -234,14 +262,17 @@ export async function streamHistoryPage<T>(x: LocalExchange, batches: AsyncItera
   }
   signal?.throwIfAborted();
   return nativeWindow(route, x.op, x.body, extent, at => {
+    if (at === prior && prefix) return prefix;
     if (at === extent) return edge();
-    if (!prefix) throw new Rejection('stale_cursor');
-    return prefix;
+    throw new Rejection('stale_cursor');
   }, (start, stop, backwards) => projectSpans(spans, project, start, stop, backwards));
 }
 
 const stride = 256;
-interface Index extends Boundary { offsets: number[]; count: unknown; identity: unknown }
+interface Index extends Boundary {
+  offsets: number[]; count: unknown; identity: unknown;
+  prefix?: Boundary & { extent: number };
+}
 const snapshots = new WeakMap<object, Index>();
 type Identity<T> = (item:T) => unknown;
 
@@ -252,12 +283,13 @@ async function historyIndex<T>(entries: readonly T[], count: (item:T) => number,
     identity: Identity<T> | undefined, prior: unknown, signal?: AbortSignal) {
   const previous = row(prior) ? Number(prior.extent) : -1;
   const frozen = Object.isFrozen(entries);
-  const cached = frozen ? snapshots.get(entries) : undefined;
+  const saved = frozen ? snapshots.get(entries) : undefined;
+  const cached = saved?.count === count && saved.identity === identity ? saved : undefined;
   let prefix: Boundary | undefined;
-  if (cached?.count === count && cached.identity === identity &&
-      (previous === entries.length || previous < 0)) {
-    return {index:cached, prefix};
-  }
+  // An older reader can keep the same cut across several requests. Retain
+  // only its last checked edge alongside this immutable observation.
+  if (cached && (previous === entries.length || previous < 0 || cached.prefix?.extent === previous))
+    return {index:cached, prefix:cached.prefix};
   const offsets: number[] = [];
   const hash = createHash('sha256');
   let head = 0;
@@ -277,6 +309,10 @@ async function historyIndex<T>(entries: readonly T[], count: (item:T) => number,
     if (i === previous) {
       flush();
       prefix = edge(i);
+      if (cached) {
+        cached.prefix = {...prefix, extent:i};
+        return {index:cached, prefix};
+      }
     }
     if (i % stride === 0) {
       offsets.push(head);
@@ -298,7 +334,7 @@ async function historyIndex<T>(entries: readonly T[], count: (item:T) => number,
   }
   flush();
   const index = {...edge(entries.length), offsets, count, identity};
-  if (frozen) snapshots.set(entries, index);
+  if (frozen) snapshots.set(entries, prefix ? {...index, prefix:{...prefix, extent:previous}} : index);
   return {index, prefix};
 }
 

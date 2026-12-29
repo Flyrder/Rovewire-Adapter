@@ -1,4 +1,4 @@
-import { realpath, readFile, readdir, stat } from 'node:fs/promises';
+import { open, realpath, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -179,8 +179,9 @@ async function findByHeader(
     if (!name.endsWith('.jsonl')) continue;
     const path = join(sessionDir, name);
     try {
-      const file = await readSessionFile(path);
-      if (file.header.id === nativeSessionId && inWorkspace(file.header.cwd, workspace)) return path;
+      const match = await scanSession(path, header =>
+        header.id === nativeSessionId && inWorkspace(header.cwd, workspace));
+      if (match) return path;
     } catch {
       // Keep scanning; a damaged unrelated session is not a lookup failure.
     }
@@ -188,27 +189,55 @@ async function findByHeader(
   return undefined;
 }
 
-export async function readSessionFile(path: string): Promise<PiSessionFile> {
-  const content = await readFile(path, 'utf8');
-  const lines = content.split('\n');
-  // Pi appends whole JSON lines, so an unterminated final line is a torn write
-  // in progress. Ignore it until the writer finishes instead of failing history.
-  if (lines.length > 0 && !content.endsWith('\n') && lines[lines.length - 1]?.trim()) {
-    lines.pop();
+// Decode UTF-8 across chunk boundaries. Pi only commits newline-terminated
+// records, so a partial final line is left for the next observation.
+async function* sessionLines(path: string) {
+  const file = await open(path, 'r');
+  try {
+    // A concurrent appender must not keep this scan open indefinitely.
+    const { size } = await file.stat();
+    if (!size) return;
+    const pending: string[] = [];
+    const input = file.createReadStream({ encoding: 'utf8', highWaterMark: 256 * 1024, end: size - 1 });
+    for await (const chunk of input) {
+      const lines: string[] = chunk.split('\n');
+      const tail = lines.pop()!;
+      if (lines.length) {
+        if (pending.length) {
+          pending.push(lines[0]!);
+          lines[0] = pending.join('');
+          pending.length = 0;
+        }
+        yield lines;
+      }
+      if (tail) pending.push(tail);
+    }
+  } finally {
+    await file.close();
   }
+}
+
+export async function readSessionFile(path: string): Promise<PiSessionFile> {
+  const file = await scanSession(path);
+  if (!file) throw new HostError('not_found', 'empty session file');
+  return file;
+}
+
+async function scanSession(path: string, matches?: (header: PiSessionFile['header']) => boolean) {
   let header: PiSessionFile['header'] | undefined;
   const entries: PiSessionEntry[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
+  let lineNumber = 0;
+  for await (const lines of sessionLines(path)) for (const line of lines) {
+    lineNumber++;
     if (!line || !line.trim()) continue;
     let value: unknown;
     try {
       value = JSON.parse(line);
     } catch {
-      throw new HostError('adaptation_gap', `session file has malformed JSON at line ${index + 1}`);
+      throw new HostError('adaptation_gap', `session file has malformed JSON at line ${lineNumber}`);
     }
     if (!value || typeof value !== 'object') {
-      throw new HostError('adaptation_gap', `session file has a non-object entry at line ${index + 1}`);
+      throw new HostError('adaptation_gap', `session file has a non-object entry at line ${lineNumber}`);
     }
     const record = value as Record<string, unknown>;
     if (!header) {
@@ -223,15 +252,17 @@ export async function readSessionFile(path: string): Promise<PiSessionFile> {
         cwd: record.cwd,
         ...(typeof record.parentSession === 'string' ? { parentSession: record.parentSession } : {})
       };
+      // Stop at unrelated headers. For a match still validate the entire
+      // candidate, without keeping a second copy during directory lookup.
+      if (matches && !matches(header)) return;
       continue;
     }
     if (typeof record.id !== 'string' || typeof record.type !== 'string') {
-      throw new HostError('adaptation_gap', `session entry ${index + 1} lacks a stable id or type`);
+      throw new HostError('adaptation_gap', `session entry ${lineNumber} lacks a stable id or type`);
     }
-    entries.push(record as PiSessionEntry);
+    if (!matches) entries.push(record as PiSessionEntry);
   }
-  if (!header) throw new HostError('not_found', 'empty session file');
-  return { header, entries };
+  return header && { header, entries };
 }
 
 export function toSummary(

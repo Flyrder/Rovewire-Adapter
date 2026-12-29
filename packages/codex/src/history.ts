@@ -75,7 +75,9 @@ function records(v:Native){
 const count=(v:Native)=>v.failure&&v.failure!=='execution_failed'?2:1;
 export async function readWindow(x:LocalExchange,reader:ReadApi,threadId:string,signal?:AbortSignal){
   try{
-    return await streamHistoryPage(x,batches(reader,threadId,signal),records,count,signal);
+    // Even an unsupported item produces a gap. Every wrapped item has at
+    // least one visible row, so only the end of a long batch can be the tail.
+    return await streamHistoryPage(x,batches(reader,threadId,signal),records,count,signal,1);
   }catch(error){
     if(signal?.aborted&&error===signal.reason)throw new Rejection('timeout');
     throw error;
