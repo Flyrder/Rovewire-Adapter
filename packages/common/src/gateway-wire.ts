@@ -25,6 +25,8 @@
  */
 
 import { isInteger, isNonEmptyString, isRecord, isStringArray, type JsonValue } from './json.js';
+import { validReply, validRequest } from './manifest.js';
+import { registry } from './contract-data.js';
 
 /** ALPN both endpoints negotiate before the Hello. */
 export const GATEWAY_ALPN = 'rovewire/gateway/1';
@@ -33,7 +35,8 @@ export const GATEWAY_PROTOCOL = 'rovewire.gateway';
 /** Wire revisions this build understands. */
 export const GATEWAY_PROTOCOL_VERSIONS: readonly number[] = [1];
 export const GATEWAY_CAPABILITIES: readonly string[] = ['host_session_v1_r3'];
-export const GATEWAY_OPTIONAL_CAPABILITIES: readonly string[] = [];
+const R4_CAPABILITY = 'host_session_v1_r4';
+export const GATEWAY_OPTIONAL_CAPABILITIES: readonly string[] = [R4_CAPABILITY];
 /** Hello and negotiation reply frame cap (bytes). */
 export const HELLO_FRAME_LIMIT = 16 * 1024;
 /** RPC request frame cap (bytes). */
@@ -406,6 +409,14 @@ export interface HelloAck {
   readonly capabilities: readonly string[];
 }
 
+/** Select the session revision from this link's accepted names, never from the offer. */
+export function hostSessionRevision(capabilities: readonly string[]): 3 | 4 {
+  if (!capabilities.includes('host_session_v1_r3')) {
+    throw new GatewayError('unsupported_capability', 'Missing R3 capability');
+  }
+  return capabilities.includes(R4_CAPABILITY) ? 4 : 3;
+}
+
 /**
  * Build the Hello offer.
  *
@@ -415,10 +426,14 @@ export interface HelloAck {
  */
 export function encodeHello(
   capabilities: readonly string[] = GATEWAY_CAPABILITIES,
-  optional: readonly string[] = [],
+  optional: readonly string[] = GATEWAY_OPTIONAL_CAPABILITIES.filter(name => !capabilities.includes(name)),
 ): string {
   if (!capabilities.includes('host_session_v1_r3')) {
     throw new GatewayError('unsupported_capability', 'A Gateway link requires the host_session_v1_r3 capability');
+  }
+  const offered = [...capabilities, ...optional];
+  if (!isStringArray(offered) || new Set(offered).size !== offered.length) {
+    throw new GatewayError('invalid_request', 'Gateway capabilities must be distinct non-empty names');
   }
   return JSON.stringify({ revision: '1', required: [...capabilities], optional: [...optional] });
 }
@@ -439,7 +454,7 @@ export function encodeHello(
 export function decodeHelloAck(
   text: string,
   required: readonly string[],
-  optional: readonly string[] = [],
+  optional: readonly string[] = GATEWAY_OPTIONAL_CAPABILITIES,
 ): HelloAck {
   let parsed: unknown;
   try {
@@ -451,29 +466,32 @@ export function decodeHelloAck(
   if (parsed.status === 'error') throw mapWireError(parsed.body);
   if (parsed.status !== 'ok') throw new GatewayError('invalid_request', 'Hello reply status must be ok or error');
   const body = parsed.body;
-  if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string' && entry.length > 0)) {
+  if (!isStringArray(body)) {
     throw new GatewayError('invalid_request', 'Hello reply body must be an array of names');
   }
-  const accepted = body as string[];
-  if (!accepted.includes('host_session_v1_r3')) throw new GatewayError('unsupported_capability', 'Missing R3 capability');
+  const accepted = body;
+  hostSessionRevision(accepted);
+  if (parsed.revision !== undefined && parsed.revision !== '1') {
+    throw new GatewayError('protocol_error', 'Unexpected Gateway Hello revision');
+  }
+  const offered = [...required, ...optional];
+  let index = 0;
+  for (const name of accepted) {
+    const at = offered.indexOf(name, index);
+    if (at < 0) {
+      throw new GatewayError('protocol_error', 'Unexpected Gateway selection or capability order');
+    }
+    index = at + 1;
+  }
   if (new Set(accepted).size !== accepted.length) {
     throw new GatewayError('protocol_error', 'Inconsistent Gateway selection');
-  }
-  const offered = new Set<string>([...required, ...optional]);
-  for (const name of accepted) {
-    if (!offered.has(name)) {
-      throw new GatewayError(
-        'protocol_error',
-        "Gateway accepted capability '" + name + "' that this client never offered",
-      );
-    }
   }
   for (const name of required) {
     if (!accepted.includes(name)) {
       throw new GatewayError('unsupported_capability', "Gateway rejected required capability '" + name + "'");
     }
   }
-  return { revision: String(parsed.revision ?? '1'), capabilities: accepted };
+  return { revision: '1', capabilities: accepted };
 }
 
 /**
@@ -484,9 +502,10 @@ export function decodeHelloAck(
  *
  * @param text - reply frame text.
  * @param method - method this reply is expected to answer.
+ * @param request - validated wire request when decoding a negotiated host exchange.
  * @throws {GatewayError} on a peer error or a malformed envelope.
  */
-export function decodeReply(text: string, method: string): JsonValue {
+export function decodeReply(text: string, method: string, request?: HostRequest): JsonValue {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -495,6 +514,12 @@ export function decodeReply(text: string, method: string): JsonValue {
   }
   if (!isRecord(parsed)) {
     throw new GatewayError('invalid_request', 'Gateway reply must be a JSON object', { method });
+  }
+  const host = method === 'host_exchange' ? request : undefined;
+  // R4 operation errors travel in body.data with the original request identity.
+  // A bare transport error cannot serve as a definitive rejection of a write.
+  if (host?.revision === 4 && (parsed.status !== 'ok' || Object.keys(parsed).length !== 2)) {
+    throw new GatewayError('protocol_error', 'Uncorrelated R4 response', { method });
   }
   if (parsed.status === 'error') throw mapWireError(parsed.body, method);
   if (parsed.status !== 'ok') {
@@ -512,6 +537,12 @@ export function decodeReply(text: string, method: string): JsonValue {
     );
   }
   const data = body.data;
+  if (host?.revision === 4 && (Object.keys(body).length !== 2 || !matchesR4Reply(host, data))) {
+    throw new GatewayError('protocol_error', 'Mismatched R4 response', { method });
+  }
+  if (host?.revision === 3 && !matchesR3Reply(host, data)) {
+    throw new GatewayError('protocol_error', 'Mismatched R3 response', { method });
+  }
   if (data === undefined) {
     if (method === 'ack_cursor') return null;
     throw new GatewayError('invalid_request', "Gateway '" + method + "' reply carried no data", { method });
@@ -527,6 +558,163 @@ export function decodeReply(text: string, method: string): JsonValue {
  */
 export function encodeRequest(method: string, fields: Record<string, JsonValue>): string {
   return JSON.stringify({ method, ...fields });
+}
+
+type WireObject = Record<string, unknown>;
+type HostRequest = {
+  method: 'host_exchange';
+  revision: 3 | 4;
+  op: string;
+  request_id: string;
+  target: WireObject;
+  body: WireObject;
+};
+
+// R3 peers keep their original envelope checks. Never accept an R4 projection on this link.
+function matchesR3Reply(request: HostRequest, data: unknown): boolean {
+  if (!isRecord(data) || data.revision !== 3 || data.op !== request.op ||
+      data.request_id !== request.request_id || 'projection' in data || ('result' in data) === ('error' in data) ||
+      ('gaps' in data && !Array.isArray(data.gaps))) return false;
+  if ('result' in data) return isRecord(data.result);
+  const err = data.error;
+  return isRecord(err) && typeof err.code === 'string' && typeof err.message === 'string' &&
+    typeof err.effect === 'string' && typeof err.retryable === 'boolean' && typeof err.stage === 'string';
+}
+
+function projectionSource(op: string): 'connector' | 'gateway' | undefined {
+  if (op === 'live.baseline' || op === 'live.pull') return 'connector';
+  if (op === 'history.page' || op === 'sync.pull') return 'gateway';
+  return undefined;
+}
+
+/** Validate a complete Gateway request. The connector's closed R3 schema stays unchanged. */
+export function validR4Request(request: unknown): request is HostRequest & {revision: 4} {
+  if (!isRecord(request) || request.revision !== 4 || typeof request.op !== 'string' ||
+      !validRequest({ ...request, revision: 3 })) return false;
+  const { target, body } = request;
+  if (!isRecord(target) || !isRecord(body)) return false;
+  if (projectionSource(request.op) && (!isNonEmptyString(target.binding_id) || !target.binding_id.trim() ||
+      !isNonEmptyString(target.session_id) || !target.session_id.trim())) return false;
+  if (request.op === 'history.page') {
+    // A continuation carries the whole original cut, including its view.
+    if (body.before === undefined) return body.through === undefined && body.view_id === undefined;
+    return body.view_id !== undefined && body.through !== undefined && body.before !== '0' &&
+      BigInt(String(body.before)) <= BigInt(String(body.through)) + 1n;
+  }
+  return true;
+}
+
+function matchesProjection(request: HostRequest, reply: WireObject): boolean {
+  const source = 'result' in reply ? projectionSource(request.op) : undefined;
+  if (!source) return !('projection' in reply);
+  const p = reply.projection;
+  return isRecord(p) && Object.keys(p).length === 4 && p.version === 1 && p.source === source &&
+    p.binding_id === request.target.binding_id && p.session_id === request.target.session_id;
+}
+
+// The closed schema has already checked decimal strings and their signed 64-bit bounds.
+// History walks backwards but each page is returned in ascending cursor order.
+function matchesHistory(request: HostRequest, result: WireObject): boolean {
+  const { body, target, op } = request;
+  if (result.resync_required === true) return result.view_id !== body.view_id;
+  if (body.view_id !== undefined && body.view_id !== result.view_id) return false;
+  const reverse = op === 'history.page';
+  const rows = reverse ? result.records : result.events;
+  if (!Array.isArray(rows) || rows.length > Number(body.limit ?? (reverse ? 50 : 64)) ||
+      (!rows.length && result.has_more)) return false;
+  let cursor: bigint;
+  if (reverse) {
+    if (body.through !== undefined && result.cut !== body.through) return false;
+    const last = body.before === undefined ? BigInt(String(result.cut)) : BigInt(String(body.before)) - 1n;
+    cursor = last - BigInt(rows.length);
+    if (cursor < 0n || result.has_more !== (cursor > 0n) ||
+        result.next !== (cursor > 0n ? String(cursor + 1n) : undefined)) return false;
+  } else {
+    cursor = BigInt(String(body.after));
+  }
+  for (const event of rows) {
+    cursor++;
+    if (event.session_id !== target.session_id || event.view_id !== result.view_id ||
+        event.cursor !== String(cursor)) return false;
+  }
+  return reverse || result.latest_cursor === String(cursor);
+}
+
+function matchesLive(body: WireObject, result: WireObject): boolean {
+  if (result.rebaseline_required === true) return true;
+  const { frames, epoch } = result;
+  if (epoch !== body.epoch || !Array.isArray(frames) || frames.length > Number(body.limit ?? 64) ||
+      (!frames.length && result.has_more)) return false;
+  let after = BigInt(String(body.after));
+  for (const frame of frames) {
+    if (frame.epoch !== epoch || frame.turn_id !== frames[0].turn_id ||
+        frame.attempt_id !== frames[0].attempt_id || frame.index !== String(after + 1n)) return false;
+    const through = BigInt(frame.through_index);
+    if (through <= after) return false;
+    after = through;
+  }
+  return result.next === String(after);
+}
+
+function matchesReceipt(request: HostRequest, result: WireObject): boolean {
+  const receipt = result.receipt;
+  const lookup = request.op === 'request.lookup';
+  if (!isRecord(receipt)) return lookup || !('if_match' in request) || request.body.preview === true;
+  const expected = lookup ? request.body.original_request_id : request.request_id;
+  if (receipt.receipt_id !== expected || (!lookup && !registry[request.op].receipts.includes(receipt.state))) {
+    return false;
+  }
+  if (lookup && isRecord(result.result)) {
+    const original = result.result.receipt;
+    if (!isRecord(original) || original.receipt_id !== expected ||
+        original.state !== receipt.state || original.effect !== receipt.effect) return false;
+  }
+  const { state, effect } = receipt;
+  switch (state) {
+    case 'accepted':
+    case 'queued': return effect === 'admitted';
+    case 'completed': return effect === 'applied';
+    case 'outcome_unknown': return effect === 'unknown';
+    case 'expired': return effect === 'none' || effect === 'unknown';
+    case 'failed': return effect === 'none' || effect === 'admitted' || effect === 'applied';
+    default: return false;
+  }
+}
+
+/** Check the wire reply against the exact request, including error and reset responses. */
+export function validR4Reply(request: unknown, reply: unknown): boolean {
+  return validR4Request(request) && matchesR4Reply(request, reply);
+}
+
+// The transport already checked its private request snapshot before dispatch.
+function matchesR4Reply(request: HostRequest, reply: unknown): boolean {
+  if (!isRecord(reply) || reply.revision !== 4 ||
+      reply.op !== request.op || reply.request_id !== request.request_id || !matchesProjection(request, reply)) {
+    return false;
+  }
+  const { projection, ...data } = reply;
+  // Check the operation first so unrelated schema alternatives never walk the payload.
+  if (!validReply({ op: request.op, ...data, revision: 3 })) return false;
+  const { error, result } = data;
+  if (isRecord(error)) {
+    return (!error.retryable || error.effect === 'none') &&
+      ((error.code !== 'outcome_unknown' && error.code !== 'release_pending') || error.effect === 'unknown');
+  }
+  if (!isRecord(result)) return false;
+  switch (request.op) {
+    case 'history.page':
+    case 'sync.pull':
+      return matchesHistory(request, result);
+    case 'live.baseline':
+      return result.active
+        ? result.epoch !== null && result.attempt_id !== undefined && result.turn_id !== undefined
+        : result.epoch === null && result.after === '0' && !('turn_id' in result) &&
+          !('attempt_id' in result) && Array.isArray(result.blocks) && !result.blocks.length;
+    case 'live.pull':
+      return matchesLive(request.body, result);
+    default:
+      return matchesReceipt(request, result);
+  }
 }
 
 /** Canonical session identity: lowercase hex UUID, as Core allocates it. */

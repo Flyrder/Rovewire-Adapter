@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { JsonValue } from '@rovewire-labs/common/json';
 import {
   GatewayTransport,
   createGatewayTransport,
@@ -422,4 +423,187 @@ test('tagged desktop bridge routes reversed and coalesced replies by request', a
     transport.hostExchange({...describe,request_id:'ba112233-4455-4677-8899-aabbccddeeff'})]);
   assert.deepEqual(first.result,{id:1});
   assert.deepEqual(second.result,{id:2});
+});
+
+const r3 = 'host_session_v1_r3';
+const r4 = 'host_session_v1_r4';
+const target = { session_id:'session', binding_id:'binding' };
+const command = {
+  ...describe, op:'command.invoke', target, body:{command_id:'status', arguments:''},
+  if_match:{profile_epoch:'current', head:'head'},
+};
+const history = { ...describe, op:'history.page', target };
+const historyReply = {
+  op:history.op, request_id:history.request_id, revision:4,
+  projection:{version:1, ...target, source:'gateway'},
+  result:{view_id:'v', head:'h', cut:'0', records:[], has_more:false},
+};
+const failure = {
+  op:command.op, request_id:command.request_id, revision:4,
+  error:{code:'outcome_unknown', message:'check receipt', effect:'unknown', stage:'recovery', retryable:false},
+};
+
+// Exercise the real length-prefixed stream and record every frame, including a lost command.
+type Frame = Record<string, JsonValue>;
+function gatewayPeer(handle: (frame: Frame) => unknown, options: Partial<GatewayTransportOptions> = {}) {
+  const core = new FakeCore();
+  const frames: Frame[] = [];
+  const peer = { capabilities:[r3, r4], frames, transport:attachTransport(core, options) };
+  core.handle = async text => {
+    const frame: Frame = JSON.parse(text);
+    frames.push(frame);
+    if (!frame.method) return JSON.stringify({ status:'ok', body:peer.capabilities });
+    const data = await handle(frame);
+    if (data === null) {
+      core.droppedStream = true;
+      return null;
+    }
+    return JSON.stringify({ status:'ok', body:{method:frame.method, data} });
+  };
+  return peer;
+}
+
+test('R4 hostExchange retains the projection and revision and leaves file transfers unversioned', async t => {
+  const { transport, frames } = gatewayPeer(frame => frame.method === 'file_transfer' ? { ok:true } : historyReply);
+  t.after(() => transport.close());
+  const input = { ...history, target:{ ...target } };
+  const pending = transport.hostExchange(input);
+  input.target.session_id = 'other';
+  assert.deepEqual(await pending, historyReply);
+  assert.deepEqual(transport.session?.capabilities, [r3, r4]);
+  assert.equal(transport.session?.revision, '1');
+  assert.deepEqual(await transport.transfer('read', { offset:'0' }), { ok:true });
+  assert.deepEqual(frames, [
+    { revision:'1', required:[r3], optional:[r4] },
+    { ...history, method:'host_exchange', revision:4 },
+    { method:'file_transfer', op:'read', body:{ offset:'0' } },
+  ]);
+});
+
+test('R4 rejects malformed requests before dispatch and rejects replay across bindings on the same link', async t => {
+  const { transport, frames } = gatewayPeer(() => historyReply);
+  t.after(() => transport.close());
+  for (const input of [
+    { ...history, target:{ session_id:'session' } },
+    { ...history, body:{ before:'4' } },
+    { ...history, projection:historyReply.projection },
+    { ...command, if_match:{} },
+  ]) {
+    await assert.rejects(transport.hostExchange(input), { code:'invalid_request' });
+  }
+  assert.equal(frames.length, 1);
+  await assert.rejects(transport.hostExchange({ ...history, target:{ ...target, binding_id:'other' } }),
+    { code:'protocol_error' });
+  assert.equal(frames.length, 2);
+});
+
+test('a large submission snapshots nested content before Hello and preserves the original receipt', async t => {
+  const text = 'x'.repeat(48 * 1024);
+  const part = { id:'text', type:'text', text };
+  const input = { ...describe, op:'message.submit', target, if_match:{ profile_epoch:'epoch', head:'head' },
+    body:{ mode:'start', client_message_id:'draft', content:[part] } };
+  const result = { receipt:{ receipt_id:input.request_id, state:'accepted', effect:'admitted',
+    client_message_id:'draft', attempt_id:'attempt', turn_id:'turn' } };
+  const response = { op:input.op, request_id:input.request_id, revision:4, result };
+  const { transport, frames } = gatewayPeer(() => response);
+  t.after(() => transport.close());
+  const pending = transport.hostExchange(input);
+  part.text = 'edited while waiting';
+  input.if_match.head = 'other';
+  assert.deepEqual(await pending, response);
+  assert.equal(frames.length, 2);
+  assert.deepEqual(frames[1]?.body, { ...input.body, content:[{ ...part, text }] });
+  assert.deepEqual(frames[1]?.if_match, { profile_epoch:'epoch', head:'head' });
+});
+
+test('a link lost between Hello and dispatch cannot migrate a pending command to a replacement link', async t => {
+  const peer = gatewayPeer(() => failure);
+  const { transport, frames } = peer;
+  t.after(() => transport.close());
+  await transport.connect();
+  const pending = assert.rejects(transport.hostExchange(command), {code:'disconnected'});
+  await transport.disconnect();
+  peer.capabilities = [r3];
+  assert.deepEqual((await transport.connect()).capabilities, [r3]);
+  await pending;
+  assert.deepEqual(frames.map(frame => frame.method ?? 'hello'), ['hello', 'hello']);
+});
+
+test('an uncorrelated error on an R4 link cannot confirm a write rejection', async t => {
+  const core = new FakeCore();
+  const frames: Frame[] = [];
+  core.handle = async text => {
+    const frame = JSON.parse(text);
+    frames.push(frame);
+    return frame.method
+      ? JSON.stringify({status:'error', body:{code:'grant_denied', message:'no receipt'}})
+      : JSON.stringify({status:'ok', body:[r3, r4]});
+  };
+  const transport = attachTransport(core);
+  t.after(() => transport.close());
+  await assert.rejects(transport.hostExchange(command), {code:'protocol_error'});
+  assert.equal(frames.length, 2);
+});
+
+test('R4 checks error identities and never retries a command on a malformed or downgraded response', async t => {
+  let response: unknown = failure;
+  const { transport, frames } = gatewayPeer(() => response);
+  t.after(() => transport.close());
+  await assert.rejects(transport.hostExchange(command), failure.error);
+  const changes = [
+    { revision:3 }, { op:'message.submit' }, { request_id:'ba112233-4455-4677-8899-aabbccddeeff' },
+    { projection:historyReply.projection }, { error:{ ...failure.error, retryable:true } },
+    { error:{ ...failure.error, effect:'none' } }, { error:{ ...failure.error, stage:'unknown' } },
+    { result:{} }, { unexpected:true },
+  ];
+  for (const [i, change] of changes.entries()) {
+    const request_id = i.toString().padStart(8, '0') + '-4455-4677-8899-aabbccddeeff';
+    response = { ...failure, request_id, ...change };
+    await assert.rejects(transport.hostExchange({ ...command, request_id }), {code:'protocol_error'});
+  }
+  assert.equal(frames.length, changes.length + 2);
+  assert.ok(frames.slice(1).every(frame => frame.revision === 4 && frame.op === command.op));
+});
+
+test('a lost R4 command is sent once across R4 to R3 to R4 reconnects, then looked up by original ID', async t => {
+  const peer = gatewayPeer(frame => {
+    if (frame.op === command.op) return null;
+    if (frame.op === 'request.lookup') return {
+      revision:3, op:frame.op, request_id:frame.request_id, result:{ found:true,
+        receipt:{ receipt_id:command.request_id, state:'completed', effect:'applied' } },
+    };
+    return historyReply;
+  });
+  const { transport, frames } = peer;
+  t.after(() => transport.close());
+  const first = await transport.connect();
+  await assert.rejects(transport.hostExchange(command), { code:'disconnected' });
+  assert.equal(transport.state, 'disconnected');
+  peer.capabilities = [r3];
+  const lookup = { ...describe, op:'request.lookup', request_id:'ba112233-4455-4677-8899-aabbccddeeff',
+    body:{ original_request_id:command.request_id } };
+  const receipt = await transport.hostExchange(lookup);
+  assert.equal(receipt.revision, 3);
+  assert.deepEqual(transport.session?.capabilities, [r3]);
+  await assert.rejects(transport.hostExchange(history, { linkedSession:first }), { code:'disconnected' });
+  await transport.disconnect();
+  peer.capabilities = [r3, r4];
+  assert.deepEqual(await transport.hostExchange(history), historyReply);
+  assert.deepEqual(frames.filter(frame => frame.method), [
+    { ...command, method:'host_exchange', revision:4 },
+    { ...lookup, method:'host_exchange', revision:3 },
+    { ...history, method:'host_exchange', revision:4 },
+  ]);
+  assert.equal(frames.filter(frame => !frame.method).length, 3);
+});
+
+test('an explicit R3 offer rejects an unsolicited R4 selection and a projected R3 reply', async t => {
+  const peer = gatewayPeer(() => ({ ...historyReply, revision:3 }), { optionalCapabilities:[] });
+  const { transport, frames } = peer;
+  t.after(() => transport.close());
+  await assert.rejects(transport.hostExchange(command), {code:'protocol_error'});
+  assert.deepEqual(frames, [{revision:'1', required:[r3], optional:[]}]);
+  peer.capabilities = [r3];
+  await assert.rejects(transport.hostExchange(history), {code:'protocol_error'});
+  assert.equal(frames.at(-1)?.revision, 3);
 });
