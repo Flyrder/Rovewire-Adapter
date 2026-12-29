@@ -110,6 +110,7 @@ export function collectCommits({ prevTag, cwd = rootDir } = {}) {
 function instructions(version) {
   assert.match(version, RELEASE_VERSION_RE, 'Expected a six-part release version');
   const download = `https://github.com/${DEFAULT_REPOSITORY}/releases/download/v${version}`;
+  const page = `https://github.com/${DEFAULT_REPOSITORY}/releases/tag/v${version}`;
   const agents = ids.map(id => `[${id}](${releaseURL(id, version)})`).join(' · ');
   const index = `[index.json](${download}/index.json)`;
   const checksums = `[SHA256SUMS.txt](${download}/SHA256SUMS.txt)`;
@@ -119,6 +120,7 @@ function instructions(version) {
       `### Rovewire Adapter ${version} for Windows x64`,
       `For Rovewire ${version}, choose your agent to download its ZIP.`,
       agents,
+      `Download only from the [official GitHub Release](${page}). Rovewire requires a signed adapter index. Stop the import if the signature or checksum check fails.`,
       `For offline setup, keep the ZIP and ${index} in the same folder. Check the ZIP against ${checksums}, then select it in Rovewire. The integration ZIP is for desktop packaging.`,
       'Install the agent separately and complete any sign-in it requires. An adapter does not include an agent account or model access.',
       '### Commits by category',
@@ -128,6 +130,7 @@ function instructions(version) {
       `### Windows x64 版 Rovewire 适配器 ${version}`,
       `搭配 Rovewire ${version} 时，请选择正在使用的智能体，下载对应的 ZIP 单包。`,
       agents,
+      `请仅从 [Rovewire 适配器官方 GitHub 发布页](${page}) 下载。适配器索引必须有有效签名。若签名或摘要校验失败，请停止导入。`,
       `离线接入时，请将单包与 ${index} 放在同一目录。对照 ${checksums} 核对 ZIP 的摘要，再在 Rovewire 中选择该文件。集成 ZIP 用于桌面打包。`,
       '请单独安装智能体并按需登录。适配器不提供智能体账号或模型访问权限。',
       '### 提交分类统计',

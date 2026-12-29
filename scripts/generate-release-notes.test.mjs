@@ -36,8 +36,12 @@ test('CLI emits and reads back the same bilingual draft and downloaded changelog
   assert.equal(readFileSync(join(out, 'CHANGELOG.md'), 'utf8'), body);
   assert.doesNotMatch(body, /internal label/);
   assert.match(body, /## English[\s\S]*For offline setup[\s\S]*## 简体中文[\s\S]*离线接入/);
+  assert.match(body, /requires a signed adapter index/);
+  assert.match(body, /适配器索引必须有有效签名/);
+  assert.doesNotMatch(body, /Unknown publisher|未知发布者|Authenticode/);
   for (const section of body.split('\n\n## 简体中文\n\n')) {
     assert.ok(section.includes('Windows x64'));
+    assert.ok(section.includes(`https://github.com/Rovewire/Rovewire-Adapter/releases/tag/v${version}`));
     assert.ok(section.includes(`/compare/v0.0.1.26.1225.1...v${version}`));
     const download = `https://github.com/Rovewire/Rovewire-Adapter/releases/download/v${version}`;
     for (const id of ids) assert.ok(section.includes(`[${id}](${download}/${id}-windows-x64-v${version}.zip)`), id);
@@ -64,6 +68,7 @@ test('CLI emits and reads back the same bilingual draft and downloaded changelog
   for (const broken of [
     body.split('## 简体中文')[0], body.slice(body.indexOf('## 简体中文')),
     body.replace('适配器 ' + version, '适配器 0.0.1'), body.replace('index.json', 'old.json'),
+    body.replace('requires a signed adapter index', ''), body.replace('适配器索引必须有有效签名', ''),
     body.replace(`pi-windows-x64-v${version}.zip`, 'old.zip'),
   ]) {
     writeFileSync(file, broken);
