@@ -5,8 +5,11 @@ import { join } from 'node:path';
 import { contractDigest, sourceBytes } from './adapter-archive.mjs';
 import { compiledIds, ids, sessionHostIds } from './adapter-ids.mjs';
 import { encode, extract, inspect, pack, publish, sha256 } from './archive.mjs';
-import { json, root, validateCatalog, validateDiscovery } from './validate-contracts.mjs';
+import { discoveryRule, json, root, validateCatalog, validateDiscovery } from './validate-contracts.mjs';
 
+const arch = process.argv[2] ?? 'x64';
+assert.ok(['x64', 'arm64'].includes(arch));
+const suffix = arch === 'arm64' ? '-arm64' : '';
 const output = join(root, 'dist');
 const common = join(root, 'packages/common');
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -29,10 +32,10 @@ try {
     ['integration.json', encode(metadata)],
     ['licenses/Apache-2.0.txt', sourceBytes(join(root, 'LICENSE'))],
     ['common/package.json', encode({ name, version, type, license, engines, main, types, exports })],
-    ['catalog.json', sourceBytes(join(root, 'catalog.json'))],
+    ['catalog.json', sourceBytes(join(root, 'catalog' + suffix + '.json'))],
   ]);
   for (const id of ids) {
-    files.set('discovery/' + id + '.json', sourceBytes(join(root, 'packages', id, 'discovery.json')));
+    files.set('discovery/' + id + '.json', arch === 'arm64' ? encode(discoveryRule(id, arch)) : sourceBytes(join(root, 'packages', id, 'discovery.json')));
   }
   for (const entry of Object.values(exports)) {
     assert.match(entry.default, /^\.\/dist\/[\w-]+\.js$/);
@@ -47,8 +50,8 @@ try {
   const extracted = join(work, 'extracted');
   extract(inspect(archive, files.keys()), extracted);
   assert.deepEqual(json(join(extracted, 'integration.json')), metadata);
-  validateCatalog(json(join(extracted, 'catalog.json')));
-  for (const id of ids) validateDiscovery(id, json(join(extracted, 'discovery', id + '.json')));
+  validateCatalog(json(join(extracted, 'catalog.json')), { arch });
+  for (const id of ids) validateDiscovery(id, json(join(extracted, 'discovery', id + '.json')), arch);
   execFileSync(process.execPath, [
     '--permission', '--allow-fs-read=' + extracted, '--input-type=module', '-',
     JSON.stringify({ compiledIds, sessionHostIds }),
@@ -61,7 +64,7 @@ try {
   assert.equal(git('rev-parse', 'HEAD'), commit);
   assert.equal(git('status', '--porcelain'), '');
   console.log(metadata);
-  publish(output, 'rovewire-integration-v' + version + '.zip', archive);
+  publish(output, 'rovewire-integration' + suffix + '-v' + version + '.zip', archive);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

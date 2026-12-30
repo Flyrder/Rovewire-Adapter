@@ -1,6 +1,6 @@
 # OpenCode for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Download the [OpenCode CLI or Desktop](https://opencode.ai/docs/) for
    Windows x64. Use `opencode.exe` on `PATH` or the desktop installation's

@@ -7,6 +7,7 @@ on:
       - packages/**
       - schemas/**
       - catalog.json
+      - catalog-arm64.json
       - keys/adapter-index-public.pem
       - release.config.json
       - scripts/*.mjs
@@ -19,6 +20,7 @@ on:
       - packages/**
       - schemas/**
       - catalog.json
+      - catalog-arm64.json
       - keys/adapter-index-public.pem
       - release.config.json
       - scripts/*.mjs
@@ -59,6 +61,10 @@ jobs:
         run: |
           node scripts/build-adapter.mjs --all --platform windows --arch x64 --out dist
           node scripts/build-catalog.mjs
+          node scripts/build-adapter.mjs --all --platform windows --arch arm64 --out dist/arm64
+          node scripts/build-catalog.mjs --arch arm64 --out dist/arm64
+          node scripts/validate-contracts.mjs --arch arm64 --catalog dist/arm64/catalog.json --compare-frozen
+          node scripts/build-integration.mjs arm64
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
           import { generateKeyPairSync } from 'node:crypto';

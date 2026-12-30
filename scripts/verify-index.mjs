@@ -7,9 +7,9 @@ import { encode, sha256 } from './archive.mjs';
 import { maxAdapterBytes } from './adapter-archive.mjs';
 import { RELEASE_VERSION_RE, ids, filename, validateIndexSize } from './validate-contracts.mjs';
 
-function validateIndexPayload(payload) {
+function validateIndexPayload(payload, arch) {
   assert.deepEqual(Object.keys(payload).sort(), ['adapters', 'format'], 'Unexpected index payload fields');
-  assert.equal(payload.format, 'rovewire-windows-x64-r3-v1', 'Unexpected index payload format');
+  assert.equal(payload.format, 'rovewire-windows-' + arch + '-r3-v1', 'Unexpected index payload format');
   assert.ok(payload.adapters && typeof payload.adapters === 'object' && !Array.isArray(payload.adapters),
     'Index payload adapters must be an object');
   const entries = Object.entries(payload.adapters);
@@ -28,7 +28,7 @@ function validateIndexPayload(payload) {
   }
 }
 
-export function verifySignedPayload(input, publicKeyPem) {
+export function verifySignedPayload(input, publicKeyPem, arch = 'x64') {
   // Measure downloaded files before parsing, since re-encoding can discard
   // whitespace. For an in-memory envelope use the producer's serialization.
   const raw = Buffer.isBuffer(input);
@@ -47,7 +47,7 @@ export function verifySignedPayload(input, publicKeyPem) {
     'Index signature verification failed');
 
   const payload = JSON.parse(envelope.payload);
-  validateIndexPayload(payload);
+  validateIndexPayload(payload, arch);
   return payload;
 }
 
@@ -57,16 +57,17 @@ export function verifyIndex({
   zipDir,
   freshDir,
   freshZipDir,
+  arch = 'x64',
 }) {
   let envelope = indexPathOrObject;
   if (typeof indexPathOrObject === 'string') {
     validateIndexSize(statSync(indexPathOrObject).size);
     envelope = readFileSync(indexPathOrObject);
   }
-  const payload = verifySignedPayload(envelope, publicKeyPem);
+  const payload = verifySignedPayload(envelope, publicKeyPem, arch);
   const freshRoot = freshDir || freshZipDir;
   for (const [id, entry] of Object.entries(payload.adapters)) {
-    const name = filename(id, entry.version);
+    const name = filename(id, entry.version, arch);
     const zipPath = join(zipDir, name);
     const stat = lstatSync(zipPath);
     assert.ok(stat.isFile() && stat.size === entry.size_bytes, 'Size mismatch for ' + name);
@@ -87,6 +88,7 @@ if (import.meta.main) {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      arch: { type: 'string' },
       index: { type: 'string' },
       'public-key': { type: 'string' },
       'zip-dir': { type: 'string' },
@@ -102,6 +104,7 @@ if (import.meta.main) {
     process.exit(2);
   }
   const result = verifyIndex({
+    arch: values.arch,
     indexPathOrObject: index,
     publicKeyPem: readFileSync(publicKeyPath, 'utf8'),
     zipDir,

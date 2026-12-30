@@ -111,13 +111,13 @@ function instructions(version) {
   assert.match(version, RELEASE_VERSION_RE, 'Expected a six-part release version');
   const download = `https://github.com/${DEFAULT_REPOSITORY}/releases/download/v${version}`;
   const page = `https://github.com/${DEFAULT_REPOSITORY}/releases/tag/v${version}`;
-  const agents = ids.map(id => `[${id}](${releaseURL(id, version)})`).join(' · ');
-  const index = `[index.json](${download}/index.json)`;
+  const agents = ['x64', 'arm64'].map(arch => 'Windows ' + arch + ' — ' + ids.map(id => `[${id}](${releaseURL(id, version, arch)})`).join(' · ')).join('\n\n');
+  const index = `[index.json](${download}/index.json) (x64) / [index-arm64.json](${download}/index-arm64.json) (ARM64)`;
   const checksums = `[SHA256SUMS.txt](${download}/SHA256SUMS.txt)`;
   return {
     en: [
       '## English',
-      `### Rovewire Adapter ${version} for Windows x64`,
+      `### Rovewire Adapter ${version} for Windows x64 / ARM64`,
       `For Rovewire ${version}, choose your agent to download its ZIP.`,
       agents,
       `Download only from the [official GitHub Release](${page}). Rovewire requires a signed adapter index. Stop the import if the signature or checksum check fails.`,
@@ -127,7 +127,7 @@ function instructions(version) {
     ].join('\n\n'),
     zh: [
       '## 简体中文',
-      `### Windows x64 版 Rovewire 适配器 ${version}`,
+      `### Windows x64 / ARM64 版 Rovewire 适配器 ${version}`,
       `搭配 Rovewire ${version} 时，请选择正在使用的智能体，下载对应的 ZIP 单包。`,
       agents,
       `请仅从 [Rovewire 适配器官方 GitHub 发布页](${page}) 下载。适配器索引必须有有效签名。若签名或摘要校验失败，请停止导入。`,

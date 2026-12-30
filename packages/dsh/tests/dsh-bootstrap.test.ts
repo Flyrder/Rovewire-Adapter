@@ -60,8 +60,9 @@ test('the managed DSH kernel accepts only reviewed versions, runtimes and native
     ]) assert.throws(() => kernelProfile({ ...pkg, ...invalid }, runtime()), /incompatible_kernel/);
   }
   for (const pkg of [legacy, ...candidates]) {
+    kernelProfile(pkg, { ...runtime(), arch: 'arm64' });
     for (const invalid of [
-      { platform: 'linux' }, { arch: 'arm64' }, { versions: { node: '24.24.0', modules: '136' } },
+      { platform: 'linux' }, { arch: 'ia32' }, { versions: { node: '24.24.0', modules: '136' } },
     ]) assert.throws(() => kernelProfile(pkg, { ...runtime(), ...invalid }), /incompatible_kernel/);
   }
 });

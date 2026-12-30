@@ -1,6 +1,6 @@
 # Cursor adapter
 
-On Windows x64, Rovewire needs a separate Cursor Agent CLI installation that
+On Windows, Rovewire needs a separate Cursor Agent CLI installation that
 supports the Agent Client Protocol (ACP). Rovewire Desktop supplies
 the adapter runtime.
 

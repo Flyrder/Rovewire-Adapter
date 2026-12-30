@@ -45,7 +45,7 @@ test('CLI emits and reads back the same bilingual draft and downloaded changelog
     assert.ok(section.includes(`/compare/v0.0.1.26.1225.1...v${version}`));
     const download = `https://github.com/Rovewire/Rovewire-Adapter/releases/download/v${version}`;
     for (const id of ids) assert.ok(section.includes(`[${id}](${download}/${id}-windows-x64-v${version}.zip)`), id);
-    for (const file of ['index.json', 'SHA256SUMS.txt']) {
+    for (const file of ['index.json', 'index-arm64.json', 'SHA256SUMS.txt']) {
       assert.ok(section.includes(`[${file}](${download}/${file})`), file);
     }
   }
@@ -81,7 +81,7 @@ test('release workflow compares the draft body and downloaded changelog before p
   const steps = [
     'gh release create "$tag" --draft', 'gh release download "$tag"', 'diff -qr "$RELEASE_ASSETS" "$downloaded"',
     'gh release view "$tag" --json isDraft,tagName,targetCommitish,body',
-    '--verify-draft "$NOTES_DIR/draft.json" --commit "$(git rev-parse HEAD)" --changelog "$downloaded/CHANGELOG.md"',
+    '--verify-draft "$RUNNER_TEMP/draft.json" --commit "$(git rev-parse HEAD)" --changelog "$downloaded/CHANGELOG.md"',
     'gh release edit "$tag" --draft=false',
   ];
   let last = -1;

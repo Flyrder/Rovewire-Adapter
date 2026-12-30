@@ -1,6 +1,6 @@
 # Kimi Code for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Install [Kimi Code CLI](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/getting-started.md)
    with the Windows installer or `npm install -g @moonshot-ai/kimi-code`.

@@ -1,6 +1,6 @@
 # ZCode for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Install [ZCode Desktop](https://zcode.z.ai/en/docs/install) with its bundled
    CLI, or use a native `zcode.exe` that supports `app-server --stdio`.

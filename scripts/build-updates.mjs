@@ -6,7 +6,7 @@ import { readAdapterArchive } from './adapter-archive.mjs';
 import { encode } from './archive.mjs';
 import { RELEASE_VERSION_RE, filename, ids, json, readAdapter, validateIndexSize } from './validate-contracts.mjs';
 
-export function buildUpdates(source, releases, out, key) {
+export function buildUpdates(source, releases, out, key, arch = 'x64') {
   assert.equal(key.asymmetricKeyType, 'ed25519');
   assert.ok(releases && typeof releases === 'object' && !Array.isArray(releases) && Object.keys(releases).length);
   for (const id of Object.keys(releases)) assert.ok(ids.includes(id), 'Unknown adapter ' + id);
@@ -19,13 +19,13 @@ export function buildUpdates(source, releases, out, key) {
     assert.match(version, RELEASE_VERSION_RE,
       'version must have six numeric components of 1-6 digits each');
     assert.ok(typeof notes === 'string' && notes.trim() && notes.length <= 1000);
-    const expected = readAdapter(id);
+    const expected = readAdapter(id, arch);
     assert.equal(version, expected.version, 'Plan version must match the initial ZIP');
     const { bytes, digest } = readAdapterArchive(source, expected);
-    writeFileSync(join(out, filename(id, version)), bytes);
+    writeFileSync(join(out, filename(id, version, arch)), bytes);
     adapters[id] = { version, notes, size_bytes: bytes.length, sha256: digest };
   }
-  const payload = JSON.stringify({ format: 'rovewire-windows-x64-r3-v1', adapters });
+  const payload = JSON.stringify({ format: 'rovewire-windows-' + arch + '-r3-v1', adapters });
   const signature = sign(null, Buffer.from(payload), key).toString('base64');
   const index = encode({ payload, signature });
   validateIndexSize(index.byteLength);
@@ -33,6 +33,6 @@ export function buildUpdates(source, releases, out, key) {
 }
 
 if (import.meta.main) {
-  const [, , source, plan, out] = process.argv;
-  buildUpdates(source, json(plan), out, createPrivateKey(readFileSync(0)));
+  const [, , source, plan, out, arch] = process.argv;
+  buildUpdates(source, json(plan), out, createPrivateKey(readFileSync(0)), arch);
 }

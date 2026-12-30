@@ -1,6 +1,6 @@
 # MiniMax Code for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Follow the [MiniMax Code CLI installation guide](https://github.com/MiniMax-AI/minimax-code#quick-start)
    for Windows. Rovewire uses the installer's current release or a complete

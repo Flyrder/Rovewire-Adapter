@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, realpath, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -108,7 +108,7 @@ test('Cordis disable/remove reaps owned Gateway and only detaches shared Gateway
 });
 
 test('executor exposure is explicit, requires enforcement and confirms Full Access separately', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'rovewire-policy-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'rovewire-policy-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const selected = join(dir, 'selected');
   await mkdir(selected);

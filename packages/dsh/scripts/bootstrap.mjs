@@ -15,14 +15,14 @@ export function kernelProfile(pkg, runtime) {
     ? runtime.versions.node === '24.24.0' && pkg.engines?.node === '^24.22.3 || >=26.13.1'
     : pkg.version === '0.2.2-rc.5' && ['24.17.0', '24.22.1', '24.24.0'].includes(runtime.versions.node);
   if (pkg.name !== '@deepseek-ai/dsh' || !supported || runtime.versions.modules !== '137' ||
-      runtime.arch !== 'x64' || runtime.platform !== 'win32') throw Error('incompatible_kernel');
+      !['x64', 'arm64'].includes(runtime.arch) || runtime.platform !== 'win32') throw Error('incompatible_kernel');
   return {
     inject: separateModels ? [...requiredServices, 'modelController'] : [...requiredServices],
     catalog: separateModels ? ctx => ctx.modelController.catalog() : ctx => ctx.sessionController.modelCatalog(),
   };
 }
 
-function check(entry) {
+export function checkKernel(entry) {
   const bin=realpathSync.native(entry);
   const root=dirname(dirname(bin));
   const anchor=join(root,'package.json');
@@ -31,7 +31,7 @@ function check(entry) {
   const kernel=kernelProfile(pkg,process);
   const require=createRequire(anchor);
   const pty=dirname(require.resolve('node-pty/package.json'));
-  require(join(pty,'prebuilds/win32-x64/conpty.node'));
+  require(join(pty,'prebuilds', 'win32-' + process.arch, 'conpty.node'));
   return {root,anchor,require,version:pkg.version,kernel};
 }
 
@@ -79,7 +79,7 @@ export function nativeModelPatches(boot) {
 
 // The harness accepts an application-owned profile independently of DSH_HOME.
 async function worker(c) {
-  const {root,anchor,require,version,kernel}=check(c.installation.entry_path);
+  const {root,anchor,require,version,kernel}=checkKernel(c.installation.entry_path);
   const boot=await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')).href);
   const {runProfile}=await import(pathToFileURL(join(root,'lib/profile-boot.js')).href);
   const base=mkdtempSync(join(c.state_dir,'profile-'));
@@ -159,7 +159,7 @@ if(process.argv[2]==='--worker'){
   process.once('message',c=>worker(c).catch(()=>{process.send?.({error:'bootstrap_failed'},()=>process.exit(1))}));
 }
 export async function bootstrap(c){
-  check(c.installation.entry_path);
+  checkKernel(c.installation.entry_path);
   const child=fork(fileURLToPath(import.meta.url),['--worker'],{execArgv:['--expose-internals'],cwd:c.state_dir,
     windowsHide:true,stdio:['ignore','ignore','ignore','ipc']});
   const exit=once(child,'close');

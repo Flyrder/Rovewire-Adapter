@@ -1,6 +1,6 @@
 # Hermes Agent
 
-Rovewire starts the installed `hermes.exe` with the `acp` argument and exchanges Agent Client Protocol (ACP) messages over standard input and output. This adapter targets native Windows x64. Install and update Hermes, its ACP dependencies and any optional tools through [Hermes](https://hermesagent.com/docs/user-guide/features/acp).
+Rovewire starts the installed `hermes.exe` with the `acp` argument and exchanges Agent Client Protocol (ACP) messages over standard input and output. Use a native Windows executable matching the desktop architecture. Install and update Hermes, its ACP dependencies and any optional tools through [Hermes](https://hermesagent.com/docs/user-guide/features/acp).
 
 1. In a terminal, configure the provider and model with `hermes model` in the Hermes profile you want to use.
 2. Run `hermes acp --check` to verify that the ACP dependencies load. This does not test provider access.

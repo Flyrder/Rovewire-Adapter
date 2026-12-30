@@ -25,6 +25,7 @@ export function runBuildUpdates({
   privateKeyPem,
   cwd = root,
   allowEphemeralKey = false,
+  arch = 'x64',
 }) {
   assert.equal(typeof privateKeyPem, 'string', 'Private key PEM string is required');
   const privateKey = createPrivateKey(privateKeyPem);
@@ -42,7 +43,7 @@ export function runBuildUpdates({
   assert.ok(existsSync(dirname(resolve(outDir))), 'Parent of output directory must exist: ' + dirname(outDir));
 
   const result = spawnSync(process.execPath,
-    ['scripts/build-updates.mjs', sourceDir, planPath, outDir], {
+    ['scripts/build-updates.mjs', sourceDir, planPath, outDir, arch], {
       cwd,
       input: privateKeyPem,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -62,6 +63,7 @@ if (import.meta.main) {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      'dual': { type: 'boolean' },
       'ephemeral-key': { type: 'boolean', default: false },
       'public-key-out': { type: 'string' },
       'public-key-output': { type: 'string' },
@@ -91,6 +93,10 @@ if (import.meta.main) {
     privateKeyPem,
     cwd: root,
     allowEphemeralKey: Boolean(values['ephemeral-key']),
+  });
+  if (values.dual) runBuildUpdates({
+    sourceDir: join(sourceDir, 'arm64'), planPath, outDir: join(outDir, 'arm64'),
+    privateKeyPem, allowEphemeralKey: Boolean(values['ephemeral-key']), arch: 'arm64',
   });
   console.log('Signed adapter update index written to ' + outDir);
 }

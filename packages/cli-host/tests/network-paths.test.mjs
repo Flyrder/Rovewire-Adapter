@@ -41,7 +41,18 @@ test('the selected CLI and project can use shares while state and authentication
   t.mock.method(fs, 'readFileSync', () => 'a'.repeat(64));
   t.mock.method(fs, 'openSync', () => 42);
   t.mock.method(fs, 'closeSync', () => {});
-  t.mock.method(fs, 'readSync', (_, bytes) => bytes.write('MZ'));
+  const expected = process.arch === 'arm64' ? 0xaa64 : 0x8664;
+  let machine = expected === 0xaa64 ? 0x8664 : 0xaa64;
+  t.mock.method(fs, 'readSync', (_, bytes, start, size, position) => {
+    if (position === 64) {
+      bytes.writeUInt32LE(0x4550);
+      bytes.writeUInt16LE(machine, 4);
+    } else {
+      bytes.write('MZ');
+      bytes.writeUInt32LE(64, 60);
+    }
+    return bytes.length;
+  });
   t.mock.method(fs, 'mkdtempSync', () => 'D:\\state\\probe');
   t.mock.method(fs, 'rmSync', () => {});
   const calls = [];
@@ -64,6 +75,9 @@ test('the selected CLI and project can use shares while state and authentication
     assert.throws(() => qualify({ ...config, exe: '\\\\nas\\tools' }, driverName), /invalid_host_binary/);
     assert.ok(!lookups.includes('\\\\nas\\tools'));
     assert.deepEqual(calls, []);
+    assert.throws(() => qualify(config, driverName), /invalid_host_binary/);
+    assert.deepEqual(calls, []);
+    machine = expected;
     const install = qualify(config, driverName);
     assert.equal(install.exe, exe);
     assert.deepEqual(install.workspaces.sample, config.workspaces.sample);
