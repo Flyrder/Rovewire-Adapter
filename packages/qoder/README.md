@@ -1,6 +1,6 @@
 # Qoder adapter
 
-On Windows x64, choose the Qoder CLI edition you use and sign in from a
+On Windows, choose the Qoder CLI edition you use and sign in from a
 Windows terminal. Both editions appear under **Qoder** in Rovewire. Rovewire
 Desktop supplies the adapter runtime.
 

@@ -8,6 +8,7 @@ import { inspect, pack } from './archive.mjs';
 import { compiledIds, sessionHostIds } from './adapter-ids.mjs';
 import {
   adapterVersion,
+  discoveryRule,
   filename,
   ids,
   json,
@@ -327,4 +328,20 @@ test('adapter schema accepts 1-6 numeric components and catalog version must mat
   const data = catalog();
   data.catalog_version = data.catalog_version === '9.9.9' ? '8.8.8' : '9.9.9';
   assert.throws(() => validateCatalog(data, frozenUrlOptions()));
+});
+
+test('every ARM64 rule, catalog and package identity excludes the x64 target', () => {
+  const arm = json(join(root, 'catalog-arm64.json'));
+  validateCatalog(arm, { arch: 'arm64' });
+  assert.throws(() => validateCatalog(arm));
+  assert.throws(() => validateCatalog(catalog(), { arch: 'arm64' }));
+  for (const id of ids) {
+    const rule = discoveryRule(id, 'arm64');
+    assert.doesNotMatch(JSON.stringify(rule), /x64|x86_64|baseline_package/);
+    assert.throws(() => validateDiscovery(id, rule));
+    const pkg = readAdapter(id, 'arm64');
+    assert.throws(() => validateAdapter(id, pkg));
+    assert.equal(arm.adapters[id].artifacts[0].url, releaseURL(id, pkg.version, 'arm64'));
+    assert.notEqual(arm.adapters[id].artifacts[0].sha256, catalog().adapters[id].artifacts[0].sha256);
+  }
 });

@@ -22,7 +22,7 @@ const fixtures = JSON.parse(readFileSync(resolve('../contract-fixtures.json'), '
 const { request, data } = fixtures.find(x => x.request.op === 'request.lookup');
 
 function installation(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cli-install-')));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'cli-install-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = name => { const path = join(root, name); mkdirSync(path); return path; };
   const home = dir('home');
@@ -31,7 +31,7 @@ function installation(t) {
   writeFileSync(token_file, token + '\n', { mode: 0o600 });
   const exe = join(root, (claude ? 'claude' : 'agy') + (process.platform === 'win32' ? '.exe' : ''));
   const fd = openSync(process.execPath, 'r');
-  const magic = Buffer.alloc(4);
+  const magic = Buffer.alloc(process.platform === 'win32' ? 4096 : 4);
   try { readSync(fd, magic); } finally { closeSync(fd); }
   writeFileSync(exe, magic, { mode: 0o700 });
   const ws = { root: dir('workspace'), read: [peer], write: [], create: [] };
@@ -48,6 +48,11 @@ test('qualification uses a private probe cwd and the real user environment witho
   });
   let probe;
   t.mock.method(childProcess, 'execFileSync', (exe, args, options) => {
+    if (!claude && process.platform === 'win32' && options.env.RW_BINARY) {
+      assert.equal(options.env.RW_BINARY, config.exe);
+      assert.match(args.at(-1), /Get-AuthenticodeSignature/);
+      return '';
+    }
     assert.equal(exe, config.exe);
     assert.deepEqual(args, ['--version']);
     assert.equal(options.shell, false);
@@ -89,7 +94,7 @@ test('unexpected binary names, launchers, driver labels and versions fail closed
   assert.throws(() => qualify(config, driverName), /incompatible_kernel/);
   writeFileSync(config.exe, '#!script');
   assert.throws(() => qualify(config, driverName), /invalid_host_binary/);
-  assert.equal(run.mock.callCount(), 3);
+  assert.equal(run.mock.callCount(), process.platform === 'win32' && !claude ? 6 : 3);
 });
 
 test('invalid grants, nested data directories and untrusted config keys fail before launch', t => {
@@ -102,7 +107,7 @@ test('invalid grants, nested data directories and untrusted config keys fail bef
     { workspaces: null }, { env: {} }, { token_file: config.home }, { host: '' },
     workspace({ read: ['*'] }), workspace({ write: [123] }), workspace({ create: undefined }),
     workspace({ root: config.state }), workspace({ root: config.home }), workspace({ root: join(config.home, '..') }),
-  ]) assert.throws(() => qualify({ ...config, ...patch }, driverName), /invalid_request/);
+  ]) assert.throws(() => qualify({ ...config, ...patch }, driverName), /invalid_request/, JSON.stringify(patch));
   for (const value of ['', 'x'.repeat(64), token + ' ', ' ' + token, token + '\n\n']) {
     writeFileSync(config.token_file, value);
     assert.throws(() => qualify(config, driverName), /authentication/);

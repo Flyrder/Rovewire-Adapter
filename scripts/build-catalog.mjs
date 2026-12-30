@@ -8,6 +8,7 @@ import { adapterVersion, ids, json, readAdapter, releaseURL, root, validateCatal
 
 const { values } = parseArgs({ options: {
   out: { type: 'string', default: join(root, 'dist') },
+  arch: { type: 'string', default: 'x64' },
   qualifications: { type: 'string' },
 } });
 const matrix = values.qualifications ? json(values.qualifications) : {};
@@ -16,7 +17,7 @@ for (const key of Object.keys(matrix)) assert.ok(ids.includes(key), 'Unknown ada
 
 const adapters = {};
 for (const id of ids) {
-  const expected = readAdapter(id);
+  const expected = readAdapter(id, values.arch);
   const { bytes, digest } = readAdapterArchive(values.out, expected);
   const qualification = Object.hasOwn(matrix, id) ? matrix[id] : {
     status: 'discoverable', supported_installations: [],
@@ -25,11 +26,11 @@ for (const id of ids) {
     qualification,
     artifacts: [{
       os: expected.platform, arch: expected.arch, runtime_env: 'native', format: 'zip',
-      entry: expected.entry, url: releaseURL(id), size_bytes: bytes.length, sha256: digest,
+      entry: expected.entry, url: releaseURL(id, expected.version, values.arch), size_bytes: bytes.length, sha256: digest,
     }],
   };
 }
 const catalog = { schema_version: 1, catalog_version: adapterVersion(), protocol_revision: 3, adapters };
-validateCatalog(catalog);
+validateCatalog(catalog, { arch: values.arch });
 writeFileSync(join(values.out, 'catalog.json'), encode(catalog));
 console.log('Verified and indexed ' + ids.length + ' adapter ZIPs');

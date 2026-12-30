@@ -1,4 +1,4 @@
-# Windows x64 release contracts
+# Windows x64 and ARM64 release contracts
 
 The [build registry](../scripts/adapter-ids.mjs) defines 15 candidates.
 Five use compiled packages and ten share the session host. The
@@ -19,13 +19,18 @@ node --test --test-concurrency=1 scripts/*.test.mjs
 node scripts/build-adapter.mjs --all --platform windows --arch x64 --out dist
 node scripts/build-catalog.mjs --out dist
 node scripts/validate-contracts.mjs --catalog dist/catalog.json
+node scripts/build-adapter.mjs --all --platform windows --arch arm64 --out dist/arm64
+node scripts/build-catalog.mjs --arch arm64 --out dist/arm64
+node scripts/validate-contracts.mjs --arch arm64 --catalog dist/arm64/catalog.json
 ```
 
-Compare every generated `artifacts` entry with the checked-in `catalog.json`,
+Compare every generated `artifacts` entry with the corresponding source snapshot (`catalog.json` or `catalog-arm64.json`),
 including each digest and size. Review changed bytes and retain separately
 reviewed qualification records when refreshing the catalog. A shared module
 change can affect every ZIP that includes it. CI compares the frozen
-artifact entries with a fresh build.
+artifact entries with a fresh build. These snapshots describe the current
+source. For immutable download URLs and hashes use the catalogs attached to
+the actual release. The release job regenerates both for the new tag.
 
 The catalog builder checks each ZIP against its adjacent `.sha256`, package
 manifest and required files. The build accepts only its deterministic ZIP
@@ -61,7 +66,8 @@ defines the remaining runtime files.
 | Compiled packages | `dist/` and any package-specific entry points and runtime dependencies |
 | Session host | All top-level `packages/session-host/*.mjs` under `./session-host/`, including `index.mjs` and both protocol drivers. The test package, lockfile and test fixtures stay out of the ZIP. |
 
-From a clean checkout, `node scripts/build-integration.mjs` builds a separate
+From a clean checkout, run `node scripts/build-integration.mjs` for x64 and
+`node scripts/build-integration.mjs arm64` for ARM64. Each builds a separate
 integration ZIP. It contains `integration.json`, the frozen catalog, one
 discovery rule per candidate, the license and common's JavaScript exports
 and type declarations. This includes the dedicated `/server` and `/journal`
@@ -71,7 +77,7 @@ archives may have a smaller adapter set.
 
 ## Read-only discovery
 
-Only execute the Windows x64 native rule set. The schemas reserve other
+Use the Windows native rule set for the selected architecture. The schemas reserve other
 platforms and WSL. Treat every source as a candidate location. Never invoke
 a candidate, shim, package manager or script during discovery.
 
@@ -79,7 +85,7 @@ a candidate, shim, package manager or script during discovery.
   known folders. Enumerate only direct version files for Claude Code.
   WinGet entries are relative to the identified installed package.
   Check AppX publisher, publisher ID and architecture.
-* For Codex bind `${target}` to `x86_64-pc-windows-msvc`. Resolve the
+* For Codex bind `${target}` to `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`. Resolve the
   platform package under the CLI's node_modules and the containing
   node_modules (hoisted), and check the CLI package itself. Try both
   vendor layouts at each root. The WinGet portable executable and Claude's

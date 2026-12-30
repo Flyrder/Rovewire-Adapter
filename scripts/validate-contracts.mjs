@@ -43,18 +43,19 @@ export function releaseVersion() {
   return v;
 }
 
-export function filename(id, version = adapterVersion()) {
+export function filename(id, version = adapterVersion(), arch = 'x64') {
+  assert.ok(['x64', 'arm64'].includes(arch), 'Unsupported Windows architecture');
   assert.ok(ids.includes(id), 'Unknown adapter ' + id);
   assert.match(version, ADAPTER_VERSION_RE);
-  return id + '-windows-x64-v' + version + '.zip';
+  return id + '-windows-' + arch + '-v' + version + '.zip';
 }
 // Six-part versions use immutable aggregate tags. Preserve the legacy tag
 // format for earlier catalogs with shorter numeric versions.
-export const releaseURL = (id, version = adapterVersion()) => {
+export const releaseURL = (id, version = adapterVersion(), arch = 'x64') => {
   assert.match(version, ADAPTER_VERSION_RE,
     'version must have 1-6 numeric components of 1-6 digits each');
   const tag = RELEASE_VERSION_RE.test(version) ? 'v' + version : 'adapters-v' + version;
-  return 'https://github.com/Rovewire/Rovewire-Adapter/releases/download/' + tag + '/' + filename(id, version);
+  return 'https://github.com/Rovewire/Rovewire-Adapter/releases/download/' + tag + '/' + filename(id, version, arch);
 };
 
 const schemas = Object.fromEntries(['adapter', 'discovery', 'catalog'].map(name =>
@@ -89,22 +90,48 @@ function matches(schema, value, rootSchema = schema) {
   }
 }
 
-export function validateDiscovery(id, rule) {
+// Discovery sources are allowlists. Translate only the reviewed platform
+// fields, including constants in the discovery schema. Baseline is x86-only.
+function armRule(value) {
+  if (Array.isArray(value)) return value.map(armRule);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => key !== 'baseline_package')
+      .map(([key, item]) => [key, armRule(item)]));
+  }
+  if (typeof value !== 'string') return value;
+  if (value === 'x64') return 'arm64';
+  return value.replace(/-(windows|win32)-x64(?=\.exe$|$)/, '-$1-arm64')
+    .replace('/x86_64_windows/', '/aarch64_windows/');
+}
+
+const armDiscovery = armRule(schemas.discovery);
+
+export function discoveryRule(id, arch) {
+  const source = json(join(root, 'packages', id, 'discovery.json'));
+  validateDiscovery(id, source);
+  const rule = arch === 'arm64' ? armRule(source) : source;
+  validateDiscovery(id, rule, arch);
+  return rule;
+}
+
+export function validateDiscovery(id, rule, arch = 'x64') {
+  assert.ok(['x64', 'arm64'].includes(arch));
   assert.ok(ids.includes(id), 'Unknown adapter ' + id);
-  assert.ok(matches(schemas.discovery, rule), id + ': discovery schema');
+  assert.ok(matches(arch === 'arm64' ? armDiscovery : schemas.discovery, rule), id + ': discovery schema');
   assert.equal(rule.agent_id, id);
   assert.equal(rule.adapter_id, id);
   assert.equal(rule.platforms.length, 1);
   const [target] = rule.platforms;
-  assert.deepEqual([target.os, target.arch, target.runtime_env], ['windows', 'x64', 'native']);
+  assert.deepEqual([target.os, target.arch, target.runtime_env], ['windows', arch, 'native']);
 }
 
-export function validateAdapter(id, adapter) {
+export function validateAdapter(id, adapter, arch = 'x64') {
   assert.ok(ids.includes(id), 'Unknown adapter ' + id);
   assert.ok(matches(schemas.adapter, adapter), id + ': adapter schema');
   assert.equal(adapter.agent_id, id);
   assert.equal(adapter.adapter_id, id);
-  assert.deepEqual([adapter.platform, adapter.arch], ['windows', 'x64']);
+  assert.deepEqual([adapter.platform, adapter.arch], ['windows', arch]);
   if (sessionHostIds.includes(id)) {
     assert.equal(adapter.min_node_version, '24.17.0', id + ': min_node_version');
   } else {
@@ -113,11 +140,13 @@ export function validateAdapter(id, adapter) {
   assert.equal(adapter.entry, 'launch.mjs');
 }
 
-export function readAdapter(id) {
+export function readAdapter(id, arch = 'x64') {
   assert.ok(ids.includes(id), 'Unknown adapter');
   const dir = join(root, 'packages', id);
   const adapter = json(join(dir, 'adapter.json'));
   validateAdapter(id, adapter);
+  adapter.arch = arch;
+  validateAdapter(id, adapter, arch);
   if (compiledIds.includes(id)) {
     assert.equal(adapter.version, json(join(dir, 'package.json')).version);
   } else {
@@ -128,21 +157,21 @@ export function readAdapter(id) {
 
 // Published catalogs may predate the session hosts. Validate them against
 // their immutable release version, independently of this checkout's version.
-export function validateReleaseCatalog(catalog, urlFor = id => releaseURL(id, catalog.catalog_version)) {
+export function validateReleaseCatalog(catalog, urlFor, arch = 'x64') {
   assert.ok(matches(schemas.catalog, catalog), 'catalog schema');
   for (const [id, { artifacts, qualification }] of Object.entries(catalog.adapters)) {
     assert.equal(artifacts.length, 1);
     const [artifact] = artifacts;
     assert.deepEqual([artifact.os, artifact.arch, artifact.runtime_env, artifact.entry, artifact.url],
-      ['windows', 'x64', 'native', 'launch.mjs', urlFor(id)], id);
+      ['windows', arch, 'native', 'launch.mjs', urlFor ? urlFor(id) : releaseURL(id, catalog.catalog_version, arch)], id);
     if (qualification.status === 'release_qualified') {
       assert.ok(qualification.supported_installations.length, id + ': missing qualified installations');
     }
   }
 }
 
-export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {}) {
-  validateReleaseCatalog(catalog, urlFor);
+export function validateCatalog(catalog, { urlFor, arch = 'x64' } = {}) {
+  validateReleaseCatalog(catalog, urlFor, arch);
   assert.deepEqual(Object.keys(catalog.adapters).sort(), [...ids].sort(), 'Incomplete build catalog');
   for (const id of ids) {
     assert.equal(catalog.catalog_version, readAdapter(id).version, id + ': catalog version');
@@ -152,19 +181,20 @@ export function validateCatalog(catalog, { urlFor = id => releaseURL(id) } = {})
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { values } = parseArgs({ options: {
     catalog: { type: 'string' },
+    arch: { type: 'string', default: 'x64' },
     'compare-frozen': { type: 'boolean' },
   } });
   assert.ok(!values['compare-frozen'] || values.catalog, '--compare-frozen requires --catalog');
   for (const id of ids) {
-    validateDiscovery(id, json(join(root, 'packages', id, 'discovery.json')));
-    readAdapter(id);
+    discoveryRule(id, values.arch);
+    readAdapter(id, values.arch);
   }
-  const frozenPath = join(root, 'catalog.json');
+  const frozenPath = join(root, values.arch === 'arm64' ? 'catalog-arm64.json' : 'catalog.json');
   const catalog = json(values.catalog ?? frozenPath);
-  validateCatalog(catalog);
+  validateCatalog(catalog, values);
   if (values['compare-frozen']) {
     const frozen = json(frozenPath);
-    validateCatalog(frozen);
+    validateCatalog(frozen, values);
     // Qualification is reviewed separately. Compare every artifact field for every ID.
     const changed = ids.filter(id => !isDeepStrictEqual(catalog.adapters[id].artifacts, frozen.adapters[id].artifacts));
     assert.ok(!changed.length, 'Rebuilt artifacts differ from catalog.json for ' + changed.join(', ') +

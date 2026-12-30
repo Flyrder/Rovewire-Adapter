@@ -1,6 +1,6 @@
 # GitHub Copilot for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Install [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
    with `winget install GitHub.Copilot` or `npm install -g @github/copilot`.

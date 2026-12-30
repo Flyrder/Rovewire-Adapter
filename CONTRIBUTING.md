@@ -130,20 +130,20 @@ Rules:
 
 All adapter-facing versions use the same complete six-part `release_version`.
 This covers `adapter.json`, the runtime `package.json`, the catalog version and
-artifact URLs, the signed update index, ZIP names and manifest `adapter_version`.
+artifact URLs, both signed update indexes, ZIP names and manifest `adapter_version`.
 The builder generates the runtime package metadata for session-host candidates
 from each adapter descriptor. The shared test package has its own version.
 Each component has 1–6 digits and the launcher accepts 1–6 numeric components.
 
 - `release_version` and `adapter_version` are the same complete six-part value (`0.0.1.26.1224.1`), shown on the release page and recorded in `release-manifest.json`.
-- Use the tag `v<release_version>`. Installation and updates use the same immutable ZIP for each adapter. See [Adapter updates](ADAPTER-UPDATES.md).
+- Use the tag `v<release_version>`. Installation and updates use the same immutable ZIP for each adapter and architecture. See [Adapter updates](ADAPTER-UPDATES.md).
 - Each ZIP places `launch.mjs` and `adapter.json` at its root. The [archive layout](docs/release-contracts.md#archive-layout) depends on the runtime. Keep the manifest and checksums consistent with the exact files staged.
 
 ### Release workflow safety
 
-- Release workflow: `.github/workflows/release.yml` (manual `workflow_dispatch` for production releases with `dry_run=false`; pushes that change `release.config.json` only run a dry-run build and verification).
-- Signing key: the Ed25519 private key for `index.json` lives only in the GitHub Actions secret `ADAPTER_INDEX_SIGNING_KEY`. Never commit private keys or print them in logs. The public verification key is stored in `keys/adapter-index-public.pem`.
-- The release workflow builds one draft first, downloads the uploaded assets back from GitHub to verify their SHA-256 digests, and only publishes them after verification succeeds.
+- Release workflow: `.github/workflows/release.yml` (manual `workflow_dispatch` on main for production releases with `dry_run=false`; pushes that change `release.config.json` only run a dry-run build and verification).
+- Signing key: the Ed25519 private key for `index.json` and `index-arm64.json` lives only in the GitHub Actions secret `ADAPTER_INDEX_SIGNING_KEY`. Never commit private keys or print them in logs. The public verification key is stored in `keys/adapter-index-public.pem`.
+- The release workflow tests the signed packages on Windows x64 and ARM64, creates one draft, downloads the uploaded assets back from GitHub to verify their SHA-256 digests, and only publishes them after verification succeeds.
 
 ### Automated release notes
 

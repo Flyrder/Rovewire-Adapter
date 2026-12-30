@@ -73,13 +73,15 @@ See [local acceptance](docs/acceptance.md) for isolated real-host runs. This rep
 
 ## Automated releases (.github/workflows/release.yml)
 
-The release workflow builds and verifies archives on `ubuntu-24.04` with Node 24.
+The workflow assembles both targets on `ubuntu-24.04`. Windows x64 and ARM64
+runners verify the staged archives with native Node 24.24.0 and run connector
+fixtures. Both jobs must pass before publishing a single release.
 Keep version bumps on the dedicated release branch. When runtime changes affect
 archive bytes, follow the [catalog review steps](docs/release-contracts.md#rebuild-and-verify).
 
 ### How to trigger a release
 
-- **Manual dry run (default):** In GitHub go to **Actions > Release adapters > Run workflow**, leave `dry_run` set to `true`, and optionally set `adapter_version_override` to a complete six-part release version (for example `0.0.1.26.1224.99`). The override is accepted **only** for dry runs. A dry run builds, tests, signs (with an in-memory ephemeral Ed25519 key if `ADAPTER_INDEX_SIGNING_KEY` is unavailable), verifies hashes, and uploads a workflow artifact named `release-dry-run-<release_version>`. It **never** creates GitHub Releases, pushes branches or tags, or runs `gh release` write commands.
+- **Manual dry run (default):** In GitHub go to **Actions > Release adapters > Run workflow**, leave `dry_run` set to `true`, and optionally set `adapter_version_override` to a complete six-part release version (for example `0.0.1.26.1224.99`). The override is accepted **only** for dry runs. A dry run builds, tests, signs (with an in-memory ephemeral Ed25519 key), verifies hashes, and uploads a workflow artifact named `release-dry-run-<release_version>`. It **never** creates GitHub Releases, pushes branches or tags, or runs `gh release` write commands.
 - **Production release:** Run the same workflow manually with `dry_run=false`. Production runs push the release branch and publish one GitHub Release, and require the `ADAPTER_INDEX_SIGNING_KEY` secret whose public SPKI SHA-256 fingerprint matches `8547649765aaac7b4a39cd2117e1b557e99297179acd4f3115cc2f38947c4917` (`keys/adapter-index-public.pem`).
 - **Config push dry run:** Pushing a change to `release.config.json` on `main` runs the workflow automatically, and the push trigger is always forced to `dry_run=true`.
 - **Approval gate:** In repository **Settings > Environments**, create an environment named `release` and add **Required reviewers** (and restrict deployment branches to `main` if desired). Every run uses `environment: release`, so reviewers must approve the job before signing or publishing steps can use environment secrets.
@@ -100,9 +102,12 @@ before building the integration archive, which embeds that commit. After publica
 open a chore PR from that branch to main and merge it after CI passes. Sync merges
 do not trigger another release build.
 
-The workflow stages one Windows x64 ZIP per registered adapter, the integration ZIP,
-`catalog.json`, signed `index.json`, `CHANGELOG.md`, `SHA256SUMS.txt` and `release-manifest.json`.
-The English changelog is generated from Conventional Commits and published as the release body.
+The workflow stages 15 ZIPs per architecture and the corresponding integration
+ZIP, catalog and signed update index. Windows x64 keeps the original asset names.
+Windows ARM64 uses `-windows-arm64-` ZIPs, `rovewire-integration-arm64-v<version>.zip`,
+`catalog-arm64.json` and `index-arm64.json`. Both sets share `CHANGELOG.md`,
+`SHA256SUMS.txt` and `release-manifest.json`.
+The bilingual changelog is generated from Conventional Commits and published as the release body.
 `SHA256SUMS.txt` covers the adapter ZIPs, integration ZIP, catalog, index and changelog.
 The manifest also records the checksum file.
 The workflow downloads the draft, compares every byte, verifies the signature and

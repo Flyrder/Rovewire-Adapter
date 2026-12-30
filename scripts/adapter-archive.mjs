@@ -99,7 +99,7 @@ export function commonPackage() {
 export function adapterFiles(adapter) {
   const pkg = commonPackage();
   const files = sessionHostIds.includes(adapter.agent_id) ? sessionHostSources() : new Map();
-  files.set('adapter.json', sourceBytes(join(root, 'packages', adapter.agent_id, 'adapter.json')));
+  files.set('adapter.json', encode(adapter));
   files.set('package.json', encode(runtimePackage(adapter)));
   files.set('launch.mjs', sourceBytes(join(root, 'scripts/launch.mjs')));
   files.set('licenses/Apache-2.0.txt', sourceBytes(join(root, 'LICENSE')));
@@ -120,6 +120,10 @@ export function inspectAdapter(bytes, adapter) {
     prefix + 'package.json', ...Object.values(commonPkg.exports).map(file => prefix + file.slice(2)),
   ];
   const files = inspect(bytes, [...required, ...runtimeEntries(adapter.agent_id)]);
+  for (const [name, data] of files) {
+    assert.ok(/\.(?:[cm]?js|json|txt|yml)$/.test(name) && !data.includes(0),
+      'Unexpected binary or native dependency: ' + name);
+  }
   assert.deepEqual(JSON.parse(files.get('adapter.json')), adapter, 'Adapter manifest mismatch');
   assert.deepEqual(JSON.parse(files.get('package.json')), runtimePackage(adapter), 'Runtime package mismatch');
   assert.deepEqual(JSON.parse(files.get(prefix + 'package.json')), commonPkg, 'Common package mismatch');
@@ -137,7 +141,7 @@ export function inspectAdapter(bytes, adapter) {
 }
 
 export function readAdapterArchive(directory, adapter) {
-  const name = filename(adapter.agent_id, adapter.version);
+  const name = filename(adapter.agent_id, adapter.version, adapter.arch);
   const path = join(directory, name);
   const stat = lstatSync(path);
   assert.ok(stat.isFile() && stat.size <= maxAdapterBytes, 'Invalid adapter ZIP: ' + name);

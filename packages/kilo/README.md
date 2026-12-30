@@ -1,6 +1,6 @@
 # Kilo for Rovewire
 
-Rovewire Desktop for Windows x64 supplies the runtime for this adapter.
+Rovewire Desktop for Windows x64 and ARM64 supplies the runtime for this adapter.
 
 1. Install the [Kilo CLI](https://kilo.ai/docs/code-with-ai/platforms/cli)
    with `npm install -g @kilocode/cli` or put the native Windows x64

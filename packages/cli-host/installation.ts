@@ -27,7 +27,7 @@ const binaryError = () => new Rejection('invalid_host_binary');
 function nativePath(value: unknown): string {
   if (typeof value !== 'string' || !isAbsolute(value) ||
       (windows ? !/^[a-z]:[\\/]/i.test(value) : /^\/mnt\/[a-z]\//i.test(value))) throw invalid();
-  const path = realpathSync(value);
+  const path = windows ? realpathSync.native(value) : realpathSync(value);
   if (windows && !/^[a-z]:[\\/]/i.test(path)) throw invalid();
   if (!windows && /^\/mnt\/[a-z]\//i.test(path)) throw invalid();
   return path;
@@ -105,8 +105,17 @@ function binary(value: unknown, name: string, state: string) {
 
     // Reject script launchers even when renamed to the expected binary.
     const fd = openSync(exe, 'r');
-    const magic = Buffer.alloc(4);
-    try { readSync(fd, magic); } finally { closeSync(fd); }
+    const magic = Buffer.alloc(windows ? 64 : 4);
+    try {
+      if (readSync(fd, magic) !== magic.length) throw binaryError();
+      if (windows) {
+        const header = Buffer.alloc(6);
+        const offset = magic.readUInt32LE(60);
+        const machine = process.arch === 'x64' ? 0x8664 : process.arch === 'arm64' ? 0xaa64 : 0;
+        if (!machine || offset < 64 || readSync(fd, header, 0, 6, offset) !== 6 ||
+            header.readUInt32LE() !== 0x4550 || header.readUInt16LE(4) !== machine) throw binaryError();
+      }
+    } finally { closeSync(fd); }
     const native = windows ? magic.readUInt16BE() === 0x4d5a : process.platform === 'darwin'
       ? [0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(magic.readUInt32BE())
       : magic.readUInt32BE() === 0x7f454c46;

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import {capabilities} from '../src/dsh-host.js';
 import { projectDsh } from '../src/dsh-exchange.js';
 import { deepStrictEqual, equal, match, doesNotMatch, rejects, throws } from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -50,7 +50,7 @@ function internalUser(seq: number, kind: string): FixtureEvent {
 }
 
 async function startHost(events: FixtureEvent[], prompts: object[] = [], imageLimits?: object, scoped=false) {
-  const dir = await mkdtemp(join(tmpdir(), 'rovewire-host-test-'));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'rovewire-host-test-')));
   const tokenFile = join(dir, 'token');
   await writeFile(tokenFile, token, { mode: 0o600 });
   let port=0;

@@ -32,6 +32,10 @@ jobs:
   release:
     # Sync merges only record an already published version.
     if: github.event_name != 'push' || !contains(github.event.head_commit.message, 'from Rovewire/release/v')
+    outputs:
+      version: ${{ steps.version.outputs.release_version }}
+      commit: ${{ steps.prepare.outputs.commit }}
+      dry: ${{ steps.version.outputs.dry_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment: release
@@ -47,7 +51,7 @@ jobs:
       - name: Set up the desktop Node.js runtime
         uses: actions/setup-node@v7
         with:
-          node-version: '24.17.0'
+          node-version: '24.24.0'
 
       - name: Compute release versions and verify target tags are free
         id: version
@@ -68,6 +72,9 @@ jobs:
           const config = json('release.config.json');
           const isDispatch = process.env.EVENT_NAME === 'workflow_dispatch';
           const dryRun = !isDispatch || String(process.env.INPUT_DRY_RUN) !== 'false';
+          if (!dryRun && process.env.GITHUB_REF !== 'refs/heads/main') {
+            throw new Error('Publish both Windows architectures from main only');
+          }
           const overrideInput = (process.env.OVERRIDE_ADAPTER_VERSION || '').trim();
           const overrideAdapterVersion = dryRun && overrideInput ? overrideInput : undefined;
           const tags = listRemoteTags();
@@ -123,13 +130,16 @@ jobs:
           node scripts/build-adapter.mjs --all --platform windows --arch x64 --out "$FRESH_DIST"
           node scripts/build-catalog.mjs --out "$FRESH_DIST"
           cp "$FRESH_DIST/catalog.json" catalog.json
+          node scripts/build-adapter.mjs --all --platform windows --arch arm64 --out "$FRESH_DIST/arm64"
+          node scripts/build-catalog.mjs --arch arm64 --out "$FRESH_DIST/arm64"
+          cp "$FRESH_DIST/arm64/catalog.json" catalog-arm64.json
           git config user.name 'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           git checkout -B "$BRANCH"
           node --input-type=module <<'EOF'
           import { execFileSync } from 'node:child_process';
           import { versionFiles } from './scripts/bump-version.mjs';
-          execFileSync('git', ['add', '--', 'release.config.json', 'catalog.json', ...versionFiles('.')]);
+          execFileSync('git', ['add', '--', 'release.config.json', 'catalog.json', 'catalog-arm64.json', ...versionFiles('.')]);
           EOF
           git commit -m "chore(release): prepare $RELEASE_VERSION"
           if [ -n "$(git status --porcelain)" ]; then
@@ -140,6 +150,7 @@ jobs:
           if [ "$DRY_RUN" != 'true' ]; then
             git push origin "HEAD:refs/heads/$BRANCH"
           fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "fresh_dist=$FRESH_DIST" >> "$GITHUB_OUTPUT"
 
       - name: Run contract checks, script tests and connector suites
@@ -195,8 +206,10 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/build-integration.mjs
+          node scripts/build-integration.mjs arm64
           node --input-type=module -e "import assert from 'node:assert/strict'; import fs from 'node:fs'; assert.equal(JSON.parse(fs.readFileSync('packages/common/package.json', 'utf8')).version, '0.0.1');"
           mkdir -p "$RUNNER_TEMP/aggregate-assets"
+          cp dist/rovewire-integration-arm64-v0.0.1.zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-arm64-v$RELEASE_VERSION.zip"
           cp dist/rovewire-integration-v0.0.1.zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v$RELEASE_VERSION.zip"
           if [ -n "$(git status --porcelain)" ]; then
             git status --porcelain
@@ -233,7 +246,7 @@ jobs:
           if [ "$DRY_RUN" = 'true' ]; then
             echo 'Using an ephemeral Ed25519 key for the dry run.'
             PUBKEY="$RUNNER_TEMP/signing-public.pem"
-            node scripts/sign-updates.mjs "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT" \
+            node scripts/sign-updates.mjs --dual "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT" \
               --ephemeral-key --public-key-out "$PUBKEY"
           else
             if [ -z "$ADAPTER_INDEX_SIGNING_KEY" ]; then
@@ -241,7 +254,7 @@ jobs:
               exit 1
             fi
             PUBKEY="keys/adapter-index-public.pem"
-            node scripts/sign-updates.mjs "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT"
+            node scripts/sign-updates.mjs --dual "$FRESH_DIST" "$RUNNER_TEMP/plan.json" "$UPDATES_OUT"
           fi
           echo "updates_out=$UPDATES_OUT" >> "$GITHUB_OUTPUT"
           echo "public_key_file=$PUBKEY" >> "$GITHUB_OUTPUT"
@@ -254,6 +267,7 @@ jobs:
           FRESH_DIST: ${{ steps.prepare.outputs.fresh_dist }}
         run: |
           set -euo pipefail
+          node scripts/verify-index.mjs --arch arm64 "$UPDATES_OUT/arm64/index.json" "$PUBKEY" "$UPDATES_OUT/arm64" "$FRESH_DIST/arm64"
           node scripts/verify-index.mjs "$UPDATES_OUT/index.json" "$PUBKEY" "$UPDATES_OUT" "$FRESH_DIST"
 
       - name: Generate English and Simplified Chinese release notes, release manifest, and checksums
@@ -275,6 +289,7 @@ jobs:
             --assets-dir "$RELEASE_ASSETS" \
             --fresh-dir "$FRESH_DIST" \
             --updates-dir "$UPDATES_OUT" \
+            --arm-integration-zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-arm64-v$RELEASE_VERSION.zip" \
             --integration-zip "$RUNNER_TEMP/aggregate-assets/rovewire-integration-v$RELEASE_VERSION.zip" \
             --notes-dir "$NOTES_DIR" \
             --release-version "$RELEASE_VERSION" \
@@ -287,11 +302,10 @@ jobs:
           echo "notes_dir=$NOTES_DIR" >> "$GITHUB_OUTPUT"
           echo "release_assets=$RELEASE_ASSETS" >> "$GITHUB_OUTPUT"
 
-      - name: Upload dry-run release assets artifact
-        if: steps.version.outputs.dry_run == 'true'
+      - name: Stage release assets for both native Windows gates
         uses: actions/upload-artifact@v7
         with:
-          name: release-dry-run-${{ steps.version.outputs.release_version }}
+          name: ${{ steps.version.outputs.dry_run == 'true' && 'release-dry-run' || 'release-staged' }}-${{ steps.version.outputs.release_version }}
           path: ${{ steps.notes.outputs.release_assets }}
           if-no-files-found: error
 
@@ -304,26 +318,97 @@ jobs:
           path: ${{ runner.temp }}/signing-public.pem
           if-no-files-found: error
 
+  native:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, arch: x64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.24.0'
+          architecture: ${{ matrix.arch }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.release.outputs.dry == 'true' && 'release-dry-run' || 'release-staged' }}-${{ needs.release.outputs.version }}
+          path: dist/assets
+          digest-mismatch: error
+      - uses: actions/download-artifact@v8
+        if: needs.release.outputs.dry == 'true'
+        with:
+          name: release-dry-run-public-key-${{ needs.release.outputs.version }}
+          path: dist/test-key
+      - name: Verify and run every Windows adapter with native Node
+        shell: pwsh
+        run: |
+          $key = if ('${{ needs.release.outputs.dry }}' -eq 'true') { 'dist/test-key/signing-public.pem' } else { 'keys/adapter-index-public.pem' }
+          node scripts/verify-windows.mjs dist/assets $key ${{ matrix.arch }}
+
+      - name: Exercise Windows session and connector fixtures
+        shell: pwsh
+        run: |
+          node scripts/build-common.mjs
+          if ($LASTEXITCODE) { throw 'Common build failed' }
+          $failed = @()
+          foreach ($id in 'session-host','cli-host','claude-code','antigravity','codex','dsh','pi') {
+            npm --prefix packages/$id ci --ignore-scripts --no-audit --no-fund
+            if ($LASTEXITCODE) { throw "$id install failed" }
+            if ($id -eq 'cli-host') { continue }
+            npm --prefix packages/$id test
+            if ($LASTEXITCODE) { $failed += $id }
+          }
+          if ($failed.Count) { throw "Failed connector fixtures: $failed" }
+
+  publish:
+    needs: [release, native]
+    if: needs.release.outputs.dry == 'false'
+    runs-on: ubuntu-24.04
+    environment: release
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      RELEASE_ASSETS: assets
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.24.0'
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-staged-${{ needs.release.outputs.version }}
+          path: assets
+          digest-mismatch: error
       - name: Create one draft and verify every downloaded asset before publishing
-        if: steps.version.outputs.dry_run == 'false'
         shell: bash
-        env:
-          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
-          NOTES_DIR: ${{ steps.notes.outputs.notes_dir }}
-          RELEASE_ASSETS: ${{ steps.notes.outputs.release_assets }}
         run: |
           set -euo pipefail
+          node scripts/build-release-manifest.mjs verify --manifest assets/release-manifest.json --assets-dir assets
+          test "$(node -p 'require("./assets/release-manifest.json").commit')" = "$(git rev-parse HEAD)"
           tag="v$RELEASE_VERSION"
           gh release create "$tag" --draft --target "$(git rev-parse HEAD)" \
-            --title "$RELEASE_VERSION" --notes-file "$NOTES_DIR/release-notes.md" "$RELEASE_ASSETS"/*
+            --title "$RELEASE_VERSION" --notes-file "$RELEASE_ASSETS/CHANGELOG.md" "$RELEASE_ASSETS"/*
           downloaded="$(mktemp -d)"
           gh release download "$tag" --dir "$downloaded"
           diff -qr "$RELEASE_ASSETS" "$downloaded"
           node scripts/build-release-manifest.mjs verify \
             --manifest "$downloaded/release-manifest.json" --assets-dir "$downloaded"
+          node scripts/verify-index.mjs --arch arm64 "$downloaded/index-arm64.json" keys/adapter-index-public.pem "$downloaded"
           node scripts/verify-index.mjs "$downloaded/index.json" keys/adapter-index-public.pem "$downloaded"
-          gh release view "$tag" --json isDraft,tagName,targetCommitish,body > "$NOTES_DIR/draft.json"
-          node scripts/generate-release-notes.mjs --release-version "$RELEASE_VERSION" --out-dir "$NOTES_DIR" \
-            --verify-draft "$NOTES_DIR/draft.json" --commit "$(git rev-parse HEAD)" --changelog "$downloaded/CHANGELOG.md"
+          cp "$RELEASE_ASSETS/CHANGELOG.md" "$RUNNER_TEMP/release-notes.md"
+          gh release view "$tag" --json isDraft,tagName,targetCommitish,body > "$RUNNER_TEMP/draft.json"
+          node scripts/generate-release-notes.mjs --release-version "$RELEASE_VERSION" --out-dir "$RUNNER_TEMP" \
+            --verify-draft "$RUNNER_TEMP/draft.json" --commit "$(git rev-parse HEAD)" --changelog "$downloaded/CHANGELOG.md"
           gh release edit "$tag" --draft=false --latest
           echo "Open a sync PR from release/$tag to main." >> "$GITHUB_STEP_SUMMARY"
